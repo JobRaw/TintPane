@@ -1,0 +1,15 @@
+# SwiftPM 与本地构建产物
+.build/
+.swiftpm/
+build/
+*.xcodeproj/
+*.xcworkspace/
+
+# macOS 系统与临时文件
+.DS_Store
+*.log
+*.tmp
+*.swp
+
+# 本地过程规划文档（仅本地留存，不随开源代码上传）
+私幕开发计划.md

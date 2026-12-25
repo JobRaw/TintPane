@@ -1,0 +1,711 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import QuartzCore
+
+/// 单个遮罩窗口的双层合成画布
+/// 底层为系统原生深色毛玻璃（纯圆角采用九宫格微蒙版、挖洞采用 Retina RGBA 双缓冲蒙版），上层为纯中性深黑压暗层
+@MainActor
+public final class PrivacyMaskCanvasView: NSView {
+    private let blurView = NSVisualEffectView()
+    private let dimmingView = DimmingLayerView()
+
+    private struct QuantizedCutout: Equatable {
+        let rect: CGRect
+        let cornerRadius: Int
+    }
+
+    /// 记录上次用于生成毛玻璃蒙版的量化状态键，避免无变化或亚像素抖动时重复重建位图
+    private struct BlurMaskCacheKey: Equatable {
+        /// 纯圆角无挖洞时启用九宫格微蒙版（与窗口尺寸解耦，缩放全程零重建）
+        let isNineSlice: Bool
+        let pointWidth: Int
+        let pointHeight: Int
+        let scalePercent: Int
+        let cornerRadius: Int
+        let clearRect: CGRect?
+        let clearCornerRadius: Int
+        let spotlightActive: Bool
+        let quantizedSpotlightCenter: CGPoint?
+        let spotlightInnerRadius: Int
+        let spotlightOuterRadius: Int
+        let cutoutOcclusions: [QuantizedCutout]
+    }
+
+    private var lastSnapshot: OverlayRenderSnapshot?
+    private var lastBlurMaskKey: BlurMaskCacheKey?
+    private var lastLaidOutSize: CGSize = .zero
+    private var blurHideGeneration: UInt64 = 0
+    /// 双缓冲交替复用的离屏位图上下文，彻底避开旧 maskImage 仍被引用导致的 CoreGraphics 写时复制全图拷贝
+    private var reusableBlurMaskContexts: [CGContext?] = [nil, nil]
+    private var reusableBlurMaskSlotIndex: Int = 0
+    private var reusableBlurMaskPixelWidth: Int = 0
+    private var reusableBlurMaskPixelHeight: Int = 0
+
+    public override var isFlipped: Bool { false }
+    public override var isOpaque: Bool { false }
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupLayers()
+    }
+
+    @available(*, unavailable)
+    public required init?(coder: NSCoder) {
+        fatalError("不支持从归档文件初始化 PrivacyMaskCanvasView")
+    }
+
+    private func setupLayers() {
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        // 底层：强制深色外观的系统原生背后毛玻璃视图
+        // 选用 .fullScreenUI 纯净模糊材质，规避 macOS 26 下 .hudWindow 在圆角处自带的 1px 高光细弧线残留
+        blurView.blendingMode = .behindWindow
+        blurView.state = .active
+        blurView.material = .fullScreenUI
+        blurView.appearance = NSAppearance(named: .darkAqua)
+        blurView.autoresizingMask = [.width, .height]
+        blurView.frame = bounds
+        blurView.isHidden = true
+        addSubview(blurView)
+
+        // 上层：纯中性深黑双区压暗与柔边聚光灯绘制层（启用图层托管以支持状态切换平滑淡变）
+        dimmingView.wantsLayer = true
+        dimmingView.autoresizingMask = [.width, .height]
+        dimmingView.frame = bounds
+        addSubview(dimmingView)
+    }
+
+    public override func layout() {
+        super.layout()
+        let newSize = bounds.size
+        let sizeChanged = abs(newSize.width - lastLaidOutSize.width) >= 0.5
+            || abs(newSize.height - lastLaidOutSize.height) >= 0.5
+        guard sizeChanged else { return }
+        lastLaidOutSize = newSize
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurView.frame = bounds
+        dimmingView.frame = bounds
+        CATransaction.commit()
+
+        dimmingView.handleBoundsSizeChanged()
+    }
+
+    public override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        // 跨不同缩放倍率（如 1x 外接屏 ↔ 2x Retina 屏）拖动时立即重建对应倍率毛玻璃蒙版
+        if let snapshot = lastSnapshot {
+            lastBlurMaskKey = nil
+            updateBlurLayer(for: snapshot, animatedDuration: 0)
+            dimmingView.forceRefreshDisplay()
+        }
+    }
+
+    /// 应用最新渲染快照（内置增量比对与平滑透明度过渡，几何尺寸始终即时对齐）
+    public func apply(snapshot: OverlayRenderSnapshot) {
+        // 临时透视期间保留当前画布内容与毛玻璃蒙版不变，由外层面板统一线性淡出/淡入，避免三重动画叠加与重复光栅化
+        if snapshot.phase == .peeking {
+            return
+        }
+
+        let previous = lastSnapshot
+        let hasVisualChange = shouldRedraw(previous: previous, current: snapshot)
+        lastSnapshot = snapshot
+
+        guard hasVisualChange || previous == nil else { return }
+
+        let shouldAnimateTransition = snapshot.transitionDuration > 0 && (
+            previous?.blurEnabled != snapshot.blurEnabled ||
+            previous?.phase != snapshot.phase ||
+            (previous?.clearRegionRect == nil) != (snapshot.clearRegionRect == nil)
+        )
+        let transitionDuration = shouldAnimateTransition ? snapshot.transitionDuration : 0
+
+        updateBlurLayer(for: snapshot, animatedDuration: transitionDuration)
+        dimmingView.apply(snapshot: snapshot, transitionDuration: transitionDuration)
+    }
+
+    // MARK: - 增量变更判定
+
+    /// 仅当遮罩未沉入同层物理夹层时才需要在蒙版中手工挖空上层同层窗口；物理夹层态由系统合成器原生裁切，零重绘零延迟
+    fileprivate static func effectiveCutoutOcclusions(for snapshot: OverlayRenderSnapshot) -> [OcclusionRegion] {
+        guard !snapshot.usesPhysicalSandwich else { return [] }
+        return snapshot.occlusions.filter(\.needsMaskCutout)
+    }
+
+    private func shouldRedraw(previous: OverlayRenderSnapshot?, current: OverlayRenderSnapshot) -> Bool {
+        guard let previous else { return true }
+        if previous.phase != current.phase ||
+            previous.usesPhysicalSandwich != current.usesPhysicalSandwich ||
+            previous.blurEnabled != current.blurEnabled ||
+            abs(previous.blurIntensity - current.blurIntensity) > 0.005 ||
+            abs(previous.dimOpacity - current.dimOpacity) > 0.005 ||
+            abs(previous.cornerRadius - current.cornerRadius) > 0.5 ||
+            previous.clearRegionRect != current.clearRegionRect ||
+            abs(previous.clearRegionCornerRadius - current.clearRegionCornerRadius) > 0.5 ||
+            abs(previous.clearRegionDimOpacity - current.clearRegionDimOpacity) > 0.005 ||
+            previous.spotlightActive != current.spotlightActive ||
+            abs(previous.spotlightInnerRadius - current.spotlightInnerRadius) > 0.5 ||
+            abs(previous.spotlightOuterRadius - current.spotlightOuterRadius) > 0.5 ||
+            Self.effectiveCutoutOcclusions(for: previous) != Self.effectiveCutoutOcclusions(for: current) ||
+            abs(previous.frame.width - current.frame.width) > 0.5 ||
+            abs(previous.frame.height - current.frame.height) > 0.5 {
+            return true
+        }
+
+        // 光标聚光灯按 1.5pt 阈值防抖，减少静止微抖重绘
+        if current.spotlightActive {
+            switch (previous.spotlightCenter, current.spotlightCenter) {
+            case (nil, nil):
+                return false
+            case (let lhs?, let rhs?):
+                return hypot(lhs.x - rhs.x, lhs.y - rhs.y) >= 1.5
+            default:
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - 底层原生毛玻璃层（纯圆角九宫格 0.02ms 微蒙版 + 挖洞态 2x Retina 蒙版 + 隐藏期缓存复用）
+
+    private func updateBlurLayer(for snapshot: OverlayRenderSnapshot, animatedDuration: TimeInterval) {
+        let wantsBlur = snapshot.blurEnabled && snapshot.blurIntensity > 0.005 && snapshot.phase != .peeking
+        guard wantsBlur else {
+            if !blurView.isHidden {
+                blurHideGeneration &+= 1
+                let expectedGeneration = blurHideGeneration
+                if animatedDuration > 0 {
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = animatedDuration
+                        blurView.animator().alphaValue = 0
+                    } completionHandler: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.blurHideGeneration == expectedGeneration else { return }
+                            let stillDisabled = (self.lastSnapshot?.blurEnabled == false)
+                                || ((self.lastSnapshot?.blurIntensity ?? 0) <= 0.005)
+                            if stillDisabled {
+                                // 隐藏时保留已有蒙版缓存，下次移出切回失焦毛玻璃零光栅化瞬时复用
+                                self.blurView.isHidden = true
+                            }
+                        }
+                    }
+                } else {
+                    blurView.alphaValue = 0
+                    blurView.isHidden = true
+                }
+            }
+            return
+        }
+
+        blurHideGeneration &+= 1
+        let targetAlpha = CGFloat(min(max(0, snapshot.blurIntensity), 1))
+        let effectiveSize = (bounds.width >= 1 && bounds.height >= 1) ? bounds.size : snapshot.frame.size
+        let backingScale = resolveBackingScaleFactor(for: snapshot.frame)
+        let maskKey = makeBlurMaskKey(for: snapshot, canvasSize: effectiveSize, scale: backingScale)
+        if maskKey != lastBlurMaskKey {
+            lastBlurMaskKey = maskKey
+            if maskKey.isNineSlice {
+                // 切入九宫格微蒙版后主动释放全尺寸双缓冲上下文，保持空闲极低内存占用
+                releaseReusableBlurMaskBuffers()
+                blurView.maskImage = Self.buildNineSliceRoundedMask(
+                    cornerRadius: CGFloat(maskKey.cornerRadius),
+                    scale: backingScale
+                )
+            } else {
+                blurView.maskImage = renderRetinaSafeBlurMaskWithReusableContext(
+                    size: effectiveSize,
+                    scale: backingScale,
+                    snapshot: snapshot
+                )
+            }
+        }
+
+        if blurView.isHidden {
+            blurView.alphaValue = animatedDuration > 0 ? 0 : targetAlpha
+            blurView.isHidden = false
+        }
+
+        if animatedDuration > 0 {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = animatedDuration
+                blurView.animator().alphaValue = targetAlpha
+            }
+        } else {
+            blurView.alphaValue = targetAlpha
+        }
+    }
+
+    private func resolveBackingScaleFactor(for appKitFrame: CGRect) -> CGFloat {
+        if let winScale = window?.backingScaleFactor, winScale > 0 {
+            return winScale
+        }
+        let center = CGPoint(x: appKitFrame.midX, y: appKitFrame.midY)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
+            return max(1.0, screen.backingScaleFactor)
+        }
+        return max(1.0, NSScreen.screens.first?.backingScaleFactor ?? 2.0)
+    }
+
+    private func makeBlurMaskKey(
+        for snapshot: OverlayRenderSnapshot,
+        canvasSize: CGSize,
+        scale: CGFloat
+    ) -> BlurMaskCacheKey {
+        let cutoutOcclusions = Self.effectiveCutoutOcclusions(for: snapshot)
+            .map { region in
+                let rect = region.localFrame
+                return QuantizedCutout(
+                    rect: CGRect(
+                        x: rect.origin.x.rounded(),
+                        y: rect.origin.y.rounded(),
+                        width: rect.width.rounded(),
+                        height: rect.height.rounded()
+                    ),
+                    cornerRadius: max(0, Int(region.cornerRadius.rounded()))
+                )
+            }
+
+        let roundedCorner = max(0, Int(snapshot.cornerRadius.rounded()))
+        let minSideForSlice = CGFloat(roundedCorner * 2 + 4)
+        // 无清晰区、无聚光灯、无上层普通窗口扣空且尺寸容纳圆角时，走九宫格可拉伸微蒙版（缩放全程零重建）
+        let canUseNineSlice = snapshot.clearRegionRect == nil
+            && !snapshot.spotlightActive
+            && cutoutOcclusions.isEmpty
+            && canvasSize.width >= minSideForSlice
+            && canvasSize.height >= minSideForSlice
+
+        if canUseNineSlice {
+            return BlurMaskCacheKey(
+                isNineSlice: true,
+                pointWidth: 0,
+                pointHeight: 0,
+                scalePercent: Int((scale * 100).rounded()),
+                cornerRadius: roundedCorner,
+                clearRect: nil,
+                clearCornerRadius: 0,
+                spotlightActive: false,
+                quantizedSpotlightCenter: nil,
+                spotlightInnerRadius: 0,
+                spotlightOuterRadius: 0,
+                cutoutOcclusions: []
+            )
+        }
+
+        let quantizedCenter: CGPoint? = snapshot.spotlightCenter.map { pt in
+            CGPoint(x: (pt.x / 1.5).rounded() * 1.5, y: (pt.y / 1.5).rounded() * 1.5)
+        }
+        let quantizedClear = snapshot.clearRegionRect.map { rect in
+            CGRect(
+                x: rect.origin.x.rounded(),
+                y: rect.origin.y.rounded(),
+                width: rect.width.rounded(),
+                height: rect.height.rounded()
+            )
+        }
+
+        return BlurMaskCacheKey(
+            isNineSlice: false,
+            pointWidth: max(1, Int(ceil(canvasSize.width))),
+            pointHeight: max(1, Int(ceil(canvasSize.height))),
+            scalePercent: Int((scale * 100).rounded()),
+            cornerRadius: roundedCorner,
+            clearRect: quantizedClear,
+            clearCornerRadius: Int(snapshot.clearRegionCornerRadius.rounded()),
+            spotlightActive: snapshot.spotlightActive,
+            quantizedSpotlightCenter: snapshot.spotlightActive ? quantizedCenter : nil,
+            spotlightInnerRadius: Int(snapshot.spotlightInnerRadius.rounded()),
+            spotlightOuterRadius: Int(snapshot.spotlightOuterRadius.rounded()),
+            cutoutOcclusions: cutoutOcclusions
+        )
+    }
+
+    /// 生成严格匹配屏幕 Retina 缩放倍率的九宫格可拉伸微圆角蒙版（耗时约 0.02ms，窗口缩放全程零重建）
+    private static func buildNineSliceRoundedMask(
+        cornerRadius: CGFloat,
+        scale: CGFloat
+    ) -> NSImage? {
+        guard cornerRadius > 0.5 else { return nil }
+        let safeScale = max(1.0, scale)
+        let r = cornerRadius
+        let side = ceil(r * 2 + 4)
+        let pixelSide = max(1, Int(ceil(side * safeScale)))
+
+        guard let ctx = CGContext(
+            data: nil,
+            width: pixelSide,
+            height: pixelSide,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.scaleBy(x: safeScale, y: safeScale)
+        let rect = CGRect(origin: .zero, size: CGSize(width: side, height: side))
+        ctx.clear(rect)
+        let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1.0))
+        ctx.addPath(path)
+        ctx.fillPath()
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        rep.size = rect.size
+        let image = NSImage(size: rect.size)
+        image.addRepresentation(rep)
+        let inset = r + 1
+        image.capInsets = NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset)
+        image.resizingMode = .stretch
+        return image
+    }
+
+    private func releaseReusableBlurMaskBuffers() {
+        reusableBlurMaskContexts = [nil, nil]
+        reusableBlurMaskSlotIndex = 0
+        reusableBlurMaskPixelWidth = 0
+        reusableBlurMaskPixelHeight = 0
+    }
+
+    /// 双缓冲交替复用离屏 CGContext 绘制全尺寸 Retina RGBA 毛玻璃挖洞蒙版
+    /// 每一帧写入另一块空闲槽位再切换 maskImage，避免上一帧仍被引用触发写时复制全图拷贝
+    private func renderRetinaSafeBlurMaskWithReusableContext(
+        size: CGSize,
+        scale: CGFloat,
+        snapshot: OverlayRenderSnapshot
+    ) -> NSImage? {
+        guard size.width >= 1, size.height >= 1 else { return nil }
+        let safeScale = max(1.0, scale)
+        let pixelWidth = max(1, Int(ceil(size.width * safeScale)))
+        let pixelHeight = max(1, Int(ceil(size.height * safeScale)))
+
+        if reusableBlurMaskPixelWidth != pixelWidth || reusableBlurMaskPixelHeight != pixelHeight {
+            reusableBlurMaskContexts = [nil, nil]
+            reusableBlurMaskSlotIndex = 0
+            reusableBlurMaskPixelWidth = pixelWidth
+            reusableBlurMaskPixelHeight = pixelHeight
+        }
+
+        let slot = reusableBlurMaskSlotIndex
+        reusableBlurMaskSlotIndex = 1 - slot
+
+        let ctx: CGContext
+        if let existing = reusableBlurMaskContexts[slot] {
+            ctx = existing
+        } else {
+            // 使用标准 RGBA 预乘透明 + bytesPerRow: 0 自动内存对齐，100% 满足 NSVisualEffectView.maskImage 底层契约
+            guard let created = CGContext(
+                data: nil,
+                width: pixelWidth,
+                height: pixelHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
+            }
+            reusableBlurMaskContexts[slot] = created
+            ctx = created
+        }
+
+        ctx.saveGState()
+        ctx.scaleBy(x: safeScale, y: safeScale)
+        let rect = CGRect(origin: .zero, size: size)
+        ctx.setBlendMode(.copy)
+        ctx.clear(rect)
+        ctx.setBlendMode(.normal)
+
+        // 1. 外框圆角内填满完全不透明（保留原生毛玻璃）
+        let outerRadius = min(CGFloat(snapshot.cornerRadius), rect.width / 2, rect.height / 2)
+        let outerPath = CGPath(roundedRect: rect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
+        ctx.addPath(outerPath)
+        ctx.clip()
+
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1.0))
+        ctx.fill(rect)
+
+        // 2. 清晰区完全挖空，保证打字区字迹 100% 锐利不模糊
+        if let clearRect = snapshot.clearRegionRect {
+            let clearRadius = min(
+                CGFloat(snapshot.clearRegionCornerRadius),
+                clearRect.width / 2,
+                clearRect.height / 2
+            )
+            let clearPath = CGPath(roundedRect: clearRect, cornerWidth: clearRadius, cornerHeight: clearRadius, transform: nil)
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            ctx.addPath(clearPath)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        // 3. 鼠标跟随柔边聚光灯：利用 destinationOut 按光学缓动停点平滑擦除毛玻璃（仅操作 Alpha 防黑圈）
+        if snapshot.spotlightActive, let center = snapshot.spotlightCenter {
+            Self.drawFeatheredSpotlightPunch(
+                in: ctx,
+                center: center,
+                innerRadius: CGFloat(snapshot.spotlightInnerRadius),
+                outerRadius: CGFloat(snapshot.spotlightOuterRadius)
+            )
+        }
+
+        // 4. 仅在非物理夹层态下对上层同层窗口按完整局部矩形 + 圆角路径挖空（物理夹层态由系统原生硬件裁切，无需挖洞）
+        let cutoutRegions = Self.effectiveCutoutOcclusions(for: snapshot)
+        if !cutoutRegions.isEmpty {
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            for region in cutoutRegions {
+                let r = min(
+                    CGFloat(region.cornerRadius),
+                    region.localFrame.width / 2,
+                    region.localFrame.height / 2
+                )
+                let path = CGPath(roundedRect: region.localFrame, cornerWidth: r, cornerHeight: r, transform: nil)
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
+        ctx.restoreGState()
+
+        guard let cgImage = ctx.makeImage() else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        rep.size = size
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        return image
+    }
+
+    /// 统一的柔边光学透镜径向擦除绘制（毛玻璃蒙版与压暗层共用，确保双层羽化曲线完全同步）
+    fileprivate static func drawFeatheredSpotlightPunch(
+        in ctx: CGContext,
+        center: CGPoint,
+        innerRadius: CGFloat,
+        outerRadius: CGFloat
+    ) {
+        let safeInner = max(0, innerRadius)
+        let safeOuter = max(safeInner + 12, outerRadius)
+
+        // 始终保持纯白 RGB 仅衰减 Alpha，彻底规避半透明边界发灰发黑
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let colors: [CGColor] = [
+            CGColor(red: 1, green: 1, blue: 1, alpha: 1.0),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0.72),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0.24),
+            CGColor(red: 1, green: 1, blue: 1, alpha: 0.0)
+        ]
+        let locations: [CGFloat] = [0.0, 0.35, 0.72, 1.0]
+
+        guard let gradient = CGGradient(
+            colorsSpace: colorSpace,
+            colors: colors as CFArray,
+            locations: locations
+        ) else {
+            return
+        }
+
+        ctx.saveGState()
+        ctx.setBlendMode(.destinationOut)
+        ctx.drawRadialGradient(
+            gradient,
+            startCenter: center,
+            startRadius: safeInner,
+            endCenter: center,
+            endRadius: safeOuter,
+            options: [.drawsBeforeStartLocation]
+        )
+        ctx.restoreGState()
+    }
+}
+
+/// 上层中性深黑双区压暗绘制视图
+/// 纯圆角均匀压暗态直出硬件 GPU 圆角纯色层（缩放零 CPU 重绘），含清晰区/聚光灯/上层扣空时自动切入精确矢量裁剪绘制
+@MainActor
+private final class DimmingLayerView: NSView {
+    private var snapshot: OverlayRenderSnapshot?
+    private var usesDirectLayerFill: Bool = false
+
+    override var isFlipped: Bool { false }
+    override var isOpaque: Bool { false }
+
+    func apply(snapshot: OverlayRenderSnapshot, transitionDuration: TimeInterval) {
+        self.snapshot = snapshot
+        let canUseDirectLayer = snapshot.phase != .peeking
+            && snapshot.phase != .hidden
+            && snapshot.clearRegionRect == nil
+            && !snapshot.spotlightActive
+            && PrivacyMaskCanvasView.effectiveCutoutOcclusions(for: snapshot).isEmpty
+
+        if canUseDirectLayer, let layer {
+            let wasDirect = usesDirectLayerFill
+            usesDirectLayerFill = true
+            let targetAlpha = snapshot.dimOpacity > 0.001 ? CGFloat(snapshot.dimOpacity) : 0
+            let targetColor = CGColor(red: 0, green: 0, blue: 0, alpha: targetAlpha)
+            let clampedRadius = min(
+                CGFloat(snapshot.cornerRadius),
+                max(0, bounds.width / 2),
+                max(0, bounds.height / 2)
+            )
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            if !wasDirect {
+                // 从自定义绘制切入硬件纯色层时同步清空旧位图缓冲，避免旧 contents 与新 backgroundColor 单帧叠加变黑
+                layer.contents = nil
+            }
+            layer.cornerCurve = .circular
+            layer.cornerRadius = clampedRadius
+            layer.masksToBounds = true
+            if transitionDuration > 0 {
+                if wasDirect {
+                    let anim = CABasicAnimation(keyPath: "backgroundColor")
+                    anim.fromValue = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+                    anim.toValue = targetColor
+                    anim.duration = transitionDuration
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    layer.add(anim, forKey: "tintpane.bgFade")
+                } else {
+                    layer.removeAnimation(forKey: "tintpane.bgFade")
+                    let fade = CATransition()
+                    fade.type = .fade
+                    fade.duration = transitionDuration
+                    fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    layer.add(fade, forKey: "tintpane.phaseFade")
+                }
+            } else {
+                layer.removeAnimation(forKey: "tintpane.bgFade")
+                layer.removeAnimation(forKey: "tintpane.phaseFade")
+            }
+            layer.backgroundColor = targetColor
+            CATransaction.commit()
+            return
+        }
+
+        let wasDirect = usesDirectLayerFill
+        usesDirectLayerFill = false
+        if let layer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAnimation(forKey: "tintpane.bgFade")
+            layer.backgroundColor = NSColor.clear.cgColor
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+            CATransaction.commit()
+
+            if transitionDuration > 0 {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = transitionDuration
+                fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(fade, forKey: "tintpane.phaseFade")
+            } else if wasDirect {
+                layer.removeAnimation(forKey: "tintpane.phaseFade")
+            }
+        }
+        needsDisplay = true
+    }
+
+    func handleBoundsSizeChanged() {
+        if usesDirectLayerFill {
+            guard let snapshot, let layer else { return }
+            let clampedRadius = min(
+                CGFloat(snapshot.cornerRadius),
+                max(0, bounds.width / 2),
+                max(0, bounds.height / 2)
+            )
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.cornerRadius = clampedRadius
+            CATransaction.commit()
+        } else {
+            needsDisplay = true
+        }
+    }
+
+    func forceRefreshDisplay() {
+        if usesDirectLayerFill {
+            handleBoundsSizeChanged()
+        } else {
+            needsDisplay = true
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.clear(bounds)
+
+        guard !usesDirectLayerFill,
+              let snapshot,
+              snapshot.phase != .peeking,
+              snapshot.phase != .hidden else {
+            return
+        }
+
+        let outerRadius = min(CGFloat(snapshot.cornerRadius), bounds.width / 2, bounds.height / 2)
+        let outerPath = CGPath(roundedRect: bounds, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
+
+        ctx.saveGState()
+        ctx.addPath(outerPath)
+        ctx.clip()
+
+        // 1. 填充纯中性深黑主防窥压暗膜（不偏色）
+        if snapshot.dimOpacity > 0.001 {
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: CGFloat(snapshot.dimOpacity)))
+            ctx.fill(bounds)
+        }
+
+        // 2. 清晰区使用 .copy 直接替换为独立暗度，确保 0% 完全原亮、15% 柔和轻暗且绝不与主区双重叠加
+        if let clearRect = snapshot.clearRegionRect {
+            let clearRadius = min(
+                CGFloat(snapshot.clearRegionCornerRadius),
+                clearRect.width / 2,
+                clearRect.height / 2
+            )
+            let clearPath = CGPath(roundedRect: clearRect, cornerWidth: clearRadius, cornerHeight: clearRadius, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(clearPath)
+            ctx.clip()
+            ctx.setBlendMode(.copy)
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: CGFloat(snapshot.clearRegionDimOpacity)))
+            ctx.fill(clearRect)
+            ctx.restoreGState()
+        }
+
+        // 3. 鼠标跟随柔边聚光灯：平滑擦除光标周围压暗膜
+        if snapshot.spotlightActive, let center = snapshot.spotlightCenter {
+            PrivacyMaskCanvasView.drawFeatheredSpotlightPunch(
+                in: ctx,
+                center: center,
+                innerRadius: CGFloat(snapshot.spotlightInnerRadius),
+                outerRadius: CGFloat(snapshot.spotlightOuterRadius)
+            )
+        }
+
+        // 4. 仅在非物理夹层态下对上层同层窗口按完整局部矩形 + 圆角路径挖空（物理夹层态直接跳过）
+        let cutoutRegions = PrivacyMaskCanvasView.effectiveCutoutOcclusions(for: snapshot)
+        if !cutoutRegions.isEmpty {
+            ctx.saveGState()
+            ctx.setBlendMode(.clear)
+            for region in cutoutRegions {
+                let r = min(
+                    CGFloat(region.cornerRadius),
+                    region.localFrame.width / 2,
+                    region.localFrame.height / 2
+                )
+                let path = CGPath(roundedRect: region.localFrame, cornerWidth: r, cornerHeight: r, transform: nil)
+                ctx.addPath(path)
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
+        }
+
+        ctx.restoreGState()
+    }
+}
