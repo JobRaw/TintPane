@@ -80,8 +80,8 @@ public final class PrivacyMaskCanvasView: NSView {
     public override func layout() {
         super.layout()
         let newSize = bounds.size
-        let sizeChanged = abs(newSize.width - lastLaidOutSize.width) >= 0.5
-            || abs(newSize.height - lastLaidOutSize.height) >= 0.5
+        let sizeChanged = abs(newSize.width - lastLaidOutSize.width) >= 0.25
+            || abs(newSize.height - lastLaidOutSize.height) >= 0.25
         guard sizeChanged else { return }
         lastLaidOutSize = newSize
 
@@ -105,19 +105,22 @@ public final class PrivacyMaskCanvasView: NSView {
     }
 
     /// 应用最新渲染快照（内置增量比对与平滑透明度过渡，几何尺寸始终即时对齐）
-    public func apply(snapshot: OverlayRenderSnapshot) {
+    /// 返回值表示本帧是否实际修改了画布视觉状态
+    @discardableResult
+    public func apply(snapshot: OverlayRenderSnapshot) -> Bool {
         // 临时透视期间保留当前画布内容与毛玻璃蒙版不变，由外层面板统一线性淡出/淡入，避免三重动画叠加与重复光栅化
         if snapshot.phase == .peeking {
-            return
+            return false
         }
 
         let previous = lastSnapshot
         let hasVisualChange = shouldRedraw(previous: previous, current: snapshot)
         lastSnapshot = snapshot
 
-        guard hasVisualChange || previous == nil else { return }
+        guard hasVisualChange || previous == nil else { return false }
 
-        let shouldAnimateTransition = snapshot.transitionDuration > 0 && (
+        // 首次出现或热备复用首帧（previous == nil）由外层面板统一淡入，内层画布绝不叠加第二层淡变
+        let shouldAnimateTransition = previous != nil && snapshot.transitionDuration > 0 && (
             previous?.blurEnabled != snapshot.blurEnabled ||
             previous?.phase != snapshot.phase ||
             (previous?.clearRegionRect == nil) != (snapshot.clearRegionRect == nil)
@@ -126,6 +129,54 @@ public final class PrivacyMaskCanvasView: NSView {
 
         updateBlurLayer(for: snapshot, animatedDuration: transitionDuration)
         dimmingView.apply(snapshot: snapshot, transitionDuration: transitionDuration)
+        return true
+    }
+
+    /// 立刻将当前画布布局与脏区同步绘制到位，避免窗口缩放或热备首帧显身落后一帧
+    public func flushDisplayIfNeeded() {
+        layoutSubtreeIfNeeded()
+        dimmingView.flushDisplayIfNeeded()
+    }
+
+    /// 停泊热备池或同窗复用前清理挂起动画并重置快照比对基线，保留毛玻璃蒙版实现同窗零重建瞬时复现
+    public func prepareForSameWindowReuse() {
+        blurHideGeneration &+= 1
+        lastSnapshot = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurView.layer?.removeAllAnimations()
+        dimmingView.cancelPendingAnimations()
+        CATransaction.commit()
+    }
+
+    /// 热备池空闲超过阈值时主动释放全尺寸双缓冲离屏上下文与非九宫格大蒙版，保持极低常驻内存
+    public func releaseIdleBuffers() {
+        if reusableBlurMaskPixelWidth > 0 || reusableBlurMaskPixelHeight > 0 {
+            releaseReusableBlurMaskBuffers()
+        }
+        if let key = lastBlurMaskKey, !key.isNineSlice {
+            lastBlurMaskKey = nil
+            lastSnapshot = nil
+            blurView.maskImage = nil
+        }
+    }
+
+    /// 跨不同目标窗口复用热备控制器前彻底清空画布缓存、蒙版与离屏上下文，杜绝旧窗残影闪现
+    public func resetForReuse() {
+        blurHideGeneration &+= 1
+        lastSnapshot = nil
+        lastBlurMaskKey = nil
+        lastLaidOutSize = .zero
+        releaseReusableBlurMaskBuffers()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        blurView.layer?.removeAllAnimations()
+        blurView.maskImage = nil
+        blurView.alphaValue = 0
+        blurView.isHidden = true
+        dimmingView.resetForReuse()
+        CATransaction.commit()
     }
 
     // MARK: - 增量变更判定
@@ -151,8 +202,8 @@ public final class PrivacyMaskCanvasView: NSView {
             abs(previous.spotlightInnerRadius - current.spotlightInnerRadius) > 0.5 ||
             abs(previous.spotlightOuterRadius - current.spotlightOuterRadius) > 0.5 ||
             Self.effectiveCutoutOcclusions(for: previous) != Self.effectiveCutoutOcclusions(for: current) ||
-            abs(previous.frame.width - current.frame.width) > 0.5 ||
-            abs(previous.frame.height - current.frame.height) > 0.5 {
+            abs(previous.frame.width - current.frame.width) >= 0.25 ||
+            abs(previous.frame.height - current.frame.height) >= 0.25 {
             return true
         }
 
@@ -194,7 +245,10 @@ public final class PrivacyMaskCanvasView: NSView {
                         }
                     }
                 } else {
-                    blurView.alphaValue = 0
+                    NSAnimationContext.runAnimationGroup { context in
+                        context.duration = 0
+                        blurView.animator().alphaValue = 0
+                    }
                     blurView.isHidden = true
                 }
             }
@@ -235,7 +289,10 @@ public final class PrivacyMaskCanvasView: NSView {
                 blurView.animator().alphaValue = targetAlpha
             }
         } else {
-            blurView.alphaValue = targetAlpha
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                blurView.animator().alphaValue = targetAlpha
+            }
         }
     }
 
@@ -546,6 +603,7 @@ private final class DimmingLayerView: NSView {
         if canUseDirectLayer, let layer {
             let wasDirect = usesDirectLayerFill
             usesDirectLayerFill = true
+            needsDisplay = false
             let targetAlpha = snapshot.dimOpacity > 0.001 ? CGFloat(snapshot.dimOpacity) : 0
             let targetColor = CGColor(red: 0, green: 0, blue: 0, alpha: targetAlpha)
             let clampedRadius = min(
@@ -634,6 +692,30 @@ private final class DimmingLayerView: NSView {
             handleBoundsSizeChanged()
         } else {
             needsDisplay = true
+        }
+    }
+
+    func flushDisplayIfNeeded() {
+        if !usesDirectLayerFill {
+            displayIfNeeded()
+        }
+    }
+
+    func cancelPendingAnimations() {
+        layer?.removeAnimation(forKey: "tintpane.bgFade")
+        layer?.removeAnimation(forKey: "tintpane.phaseFade")
+    }
+
+    func resetForReuse() {
+        snapshot = nil
+        usesDirectLayerFill = false
+        needsDisplay = false
+        if let layer {
+            layer.removeAllAnimations()
+            layer.contents = nil
+            layer.backgroundColor = NSColor.clear.cgColor
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
         }
     }
 

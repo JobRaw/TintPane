@@ -264,4 +264,70 @@ public enum OcclusionCalculator {
         }
         return kept
     }
+
+    /// 判断目标窗口在物理显示器内的实际可见部分是否已被前方实体窗口 100% 覆盖
+    /// 先裁剪掉超出屏幕边界的不可见部分（如窗口底边拖出显示器外），避免被全屏工作窗盖死后仍残留空透明遮罩
+    public static func isFullyOccluded(
+        frameAppKit: CGRect,
+        occlusions: [OcclusionRegion]
+    ) -> Bool {
+        guard !occlusions.isEmpty else { return false }
+        let fullBounds = CGRect(origin: .zero, size: frameAppKit.size)
+        let visibleLocalBounds = computeVisibleBoundsOnScreens(for: frameAppKit) ?? fullBounds
+        guard visibleLocalBounds.width >= 1, visibleLocalBounds.height >= 1 else {
+            return true
+        }
+        return occlusions.contains { region in
+            region.localFrame.insetBy(dx: -1.0, dy: -1.0).contains(visibleLocalBounds)
+        }
+    }
+
+    /// 计算目标窗口在所有物理显示器区域内的可见局部边界（AppKit 窗口局部坐标）
+    public static func computeVisibleBoundsOnScreens(for appKitFrame: CGRect) -> CGRect? {
+        var visibleGlobal = CGRect.null
+        for screen in NSScreen.screens {
+            let overlap = screen.frame.intersection(appKitFrame)
+            if !overlap.isNull && overlap.width >= 1 && overlap.height >= 1 {
+                visibleGlobal = visibleGlobal.isNull ? overlap : visibleGlobal.union(overlap)
+            }
+        }
+        guard !visibleGlobal.isNull else { return nil }
+        return CGRect(
+            x: visibleGlobal.minX - appKitFrame.minX,
+            y: visibleGlobal.minY - appKitFrame.minY,
+            width: visibleGlobal.width,
+            height: visibleGlobal.height
+        ).standardized
+    }
+
+    /// 物理夹层自检：核对当前遮罩在系统窗口表中的真实 Z 序是否紧贴目标窗正上方
+    /// 一旦发现掉到目标窗下方或中间夹进了其他非我方遮罩窗口，返回 true 触发立刻重新锚紧
+    public static func needsPhysicalSandwichReorder(
+        targetWindowID: CGWindowID,
+        overlayWindowNumber: Int,
+        systemZOrderByWindowID: [CGWindowID: Int],
+        frontToBackWindowIDs: [CGWindowID],
+        ownOverlayWindowIDs: Set<CGWindowID>
+    ) -> Bool {
+        guard overlayWindowNumber > 0,
+              let overlayZ = systemZOrderByWindowID[CGWindowID(overlayWindowNumber)],
+              let targetZ = systemZOrderByWindowID[targetWindowID] else {
+            return false
+        }
+        if overlayZ > targetZ {
+            return true
+        }
+        guard targetZ - overlayZ > 1, !frontToBackWindowIDs.isEmpty else {
+            return false
+        }
+        let upper = min(targetZ, frontToBackWindowIDs.count)
+        let lower = max(0, overlayZ + 1)
+        guard lower < upper else { return false }
+        for idx in lower..<upper {
+            if !ownOverlayWindowIDs.contains(frontToBackWindowIDs[idx]) {
+                return true
+            }
+        }
+        return false
+    }
 }

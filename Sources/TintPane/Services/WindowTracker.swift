@@ -7,10 +7,27 @@ import Observation
 import QuartzCore
 
 /// 零屏幕录制权限窗口追踪引擎
-/// 整合进程生命周期监听、辅助功能窗口/标题事件、主副窗稳定记忆、多屏遮挡与拖拽实时跟手采样
+/// 整合进程生命周期监听、辅助功能窗口/标题事件、主副窗稳定记忆、最小化还原动画门控、多屏遮挡与低延迟拖拽前瞻采样
 @MainActor
 @Observable
 public final class WindowTracker {
+    /// 供追踪快轨校对当前活跃遮罩物理夹层状态的轻量快照
+    public struct OverlaySandwichState: Equatable {
+        public let isInPhysicalSandwich: Bool
+        public let overlayWindowNumber: Int
+        public let needsFullSync: Bool
+
+        public init(
+            isInPhysicalSandwich: Bool,
+            overlayWindowNumber: Int,
+            needsFullSync: Bool = false
+        ) {
+            self.isInPhysicalSandwich = isInPhysicalSandwich
+            self.overlayWindowNumber = overlayWindowNumber
+            self.needsFullSync = needsFullSync
+        }
+    }
+
     /// 当前全部命中防窥规则且处于活跃桌面可见的窗口快照列表
     public private(set) var trackedWindows: [TrackedWindowInfo] = []
     /// 追踪引擎是否处于运行状态
@@ -28,12 +45,21 @@ public final class WindowTracker {
     /// 左键按下落在所有当前前台受保护窗之外（准备切去其他应用）时 0ms 触发，供协调器提前将遮罩沉入物理夹层
     @ObservationIgnored
     public var onWillFocusOtherAppByClick: (() -> Void)?
+    /// 左键拖拽会话结束时触发，供协调器在松手后立刻补做一次当前鼠标悬停与聚光灯评估
+    @ObservationIgnored
+    public var onDragSessionEnded: (() -> Void)?
+    /// 受保护目标进程退出时触发，供协调器清理关联状态并彻底销毁热备池残留遮罩
+    @ObservationIgnored
+    public var onTargetProcessTerminated: ((pid_t) -> Void)?
     /// 最新一帧系统全部在屏窗口的从前到后真实 Z 轴编号映射（供遮罩对象池 O(1) 校验物理夹层是否偏离）
     @ObservationIgnored
     public private(set) var latestSystemZOrderByWindowID: [CGWindowID: Int] = [:]
     /// 最新一帧系统全部在屏窗口从前到后有序编号列表
     @ObservationIgnored
     public private(set) var latestFrontToBackWindowIDs: [CGWindowID] = []
+    /// 当前拖拽预测生效期间各窗口的视觉预测坐标（供协调器全量重算帧复用，避免预测与实测来回跳变）
+    @ObservationIgnored
+    public private(set) var activePredictedFramesByWindowID: [CGWindowID: CGRect] = [:]
     /// 系统即将休眠/熄屏（true）或唤醒/亮屏恢复（false）时触发
     @ObservationIgnored
     public var onSystemSleepStateChanged: ((Bool) -> Void)?
@@ -43,9 +69,27 @@ public final class WindowTracker {
     /// 提供本应用自身遮罩窗口编号集合，供遮挡计算精准排除遮罩面板但保留偏好设置窗扣空
     @ObservationIgnored
     public var excludedOcclusionWindowIDsProvider: (() -> Set<CGWindowID>)?
+    /// 查询指定窗口当前活跃遮罩的物理夹层状态，供纯平移快道自检是否需要切回全量重锚
+    @ObservationIgnored
+    public var overlaySandwichStateProvider: ((CGWindowID) -> OverlaySandwichState?)?
+
+    /// 当前是否处于真正在拖拽平移或缩放受保护窗口的高频操作期（划选文字、拖滚动条或跨屏拖文件时返回 false，保持聚光灯与悬停唤醒正常响应）
+    public var isLeftMouseDragging: Bool {
+        isDraggingMouse && dragTranslationPredictor.isActivelyManipulatingWindow
+    }
 
     /// 过滤极小气泡、提示条、右键菜单与迷你悬浮工具的最小窗口边长阈值（pt）
-    private static let minimumWindowDimension: CGFloat = 80
+    private nonisolated static let minimumWindowDimension: CGFloat = 80
+    /// 最小化点击刚触发时的初始保护窗口（秒），防止尚未真正离屏前被误解除预隐藏
+    private static let pendingMinimizeInitialProtectionSeconds: CFTimeInterval = 0.50
+    /// 捕获硬件鼠标松开后的宽限时长（秒），防止迟到的合成拖拽事件重新拉起追踪
+    private static let hardwareMouseUpGraceSeconds: CFTimeInterval = 0.15
+    /// 触控板三指拖移等无物理按压标志的合成左键拖拽保活时长（秒）
+    private static let syntheticDragKeepAliveSeconds: CFTimeInterval = 0.12
+    /// 拖拽前瞻中最近一次鼠标事件样本的最大有效年龄（秒）
+    private static let freshMouseSampleMaxAgeSeconds: CFTimeInterval = 0.15
+    /// 平稳纯平移拖拽期间由鼠标事件直推遮罩、全系统窗口表校验降频至 50ms（20Hz），最大限度减少同步扫窗对主线程直推帧的挤占
+    private static let steadyDragVerifyIntervalSeconds: CFTimeInterval = 0.050
 
     /// 动态解析系统窗口编号映射符号，避免硬链接风险；不可用时自动降级几何匹配兜底
     private typealias AXGetWindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -73,19 +117,6 @@ public final class WindowTracker {
         let app: NSRunningApplication
     }
 
-    /// 每个目标进程的辅助功能观察者
-    @ObservationIgnored
-    private var observersByPID: [pid_t: AXObserver] = [:]
-    /// 受保护运行进程轻量缓存表（仅在应用启停、规则变更或新进程抢捕时维护，平时只有 2~3 条）
-    @ObservationIgnored
-    private var targetAppsByPID: [pid_t: RunningTargetAppInfo] = [:]
-    /// 已在全量快照中检阅过且本轮无需盖罩（如 Chrome 工作标签页或非标准透明辅助窗）的在屏窗口集合
-    /// 防止脉冲期内快轨把已知未命中窗口反复误当成“新冒出窗口”每秒 25 次触发全量跨进程查询；窗口一旦离屏即自动移除
-    @ObservationIgnored
-    private var inspectedUnmatchedOnScreenWindowIDs: Set<CGWindowID> = []
-    /// 浏览器后台轻量标题比对缓存（标题无变化时不唤醒刷新引擎、不跑全量快照）
-    @ObservationIgnored
-    private var lastBrowserTitleFingerprintByPID: [pid_t: [String]] = [:]
     /// 已核验标准业务窗口资格缓存（避免每次全量快照重复跨进程查询子角色与关闭按钮）
     private struct VerifiedWindowKind {
         let isEligible: Bool
@@ -98,51 +129,1049 @@ public final class WindowTracker {
         let buttonAppKitFrame: CGRect
     }
 
-    /// 跨最小化/切空间持久保留的整应用窗口元数据（进程退出前不清理，供还原首帧 0ms 零 AX 复活盖罩）
-    private struct RememberedWholeAppWindowMeta {
+    /// 正在执行最小化动画的窗口预隐藏记录
+    private struct PendingMinimizeEntry {
+        let startedAt: CFTimeInterval
+        let deadline: CFTimeInterval
+        let ownerPID: pid_t
+    }
+
+    /// 跨最小化/切空间持久保留的已认证受保护窗口元数据（支持整应用与浏览器双模式零等待首帧复活）
+    private struct RememberedProtectedWindowMeta {
         let ownerPID: pid_t
         let bundleIdentifier: String
         let appName: String
         let isMainWindow: Bool
         let isStandardWindow: Bool
+        let triggerMode: RuleTriggerMode
         let matchedRuleID: UUID
         let matchedRuleName: String
+        let lastKnownNormalSize: CGSize
     }
 
-    /// 单窗左键平移拖拽时的硬件光标同步预测态（抵消跨进程合成管线延迟，撞墙或停手瞬时归零不越界）
-    private struct DragTranslationState {
+    /// 快轨零等待复活窗口后的异步复核任务描述
+    private struct RevivedWindowVerification {
         let windowID: CGWindowID
-        var lastRealOrigin: CGPoint
-        var lastMouseLocation: CGPoint
-        var lastSampleTime: CFTimeInterval
-        var consecutiveFollowFrames: Int
-        var smoothedVelocity: CGVector
-        var lastPredictedOffset: CGVector
+        let ownerPID: pid_t
+        let bundleIdentifier: String
+        let triggerMode: RuleTriggerMode
     }
 
-    /// 拖拽前瞻补偿时间（秒）：抵消“窗口表读取 → 坐标提交 → 合成器下帧上屏”约 2 帧管线延迟，保守设 30ms 防过冲
-    private static let dragPredictionLeadSeconds: CGFloat = 0.030
-    /// 单轴最大预测补偿上限（pt），防止极端速度下出现明显越界
-    private static let dragPredictionMaxOffset: CGFloat = 88.0
+    // MARK: - 最小化还原动画门控（拦截程序坞还原过程过渡小黑块 + 落位后 90ms 柔滑淡入）
 
+    private struct MinimizeRestoreGate {
+        struct Entry: Equatable {
+            let windowID: CGWindowID
+            let ownerPID: pid_t
+            let preMinimizeSize: CGSize
+            let minimizedAt: CFTimeInterval
+            var hasObservedOffScreen: Bool
+            var restoreDetectedAt: CFTimeInterval?
+        }
+
+        enum Evaluation: Equatable {
+            case notTracked
+            case suppress(remainingSeconds: CFTimeInterval, isFirstDetection: Bool)
+            case allowWithoutSoftFade
+            case allowWithSoftFade
+        }
+
+        /// 程序坞最小化还原动画等待时长（秒），避开神奇效果/缩放拉伸变形期再落罩
+        static let restoreAnimationDuration: CFTimeInterval = 0.33
+        /// 判定窗口尺寸已恢复正常的最小宽高占比（80%）
+        static let minimumNormalSizeRatio: CGFloat = 0.80
+        /// 落位放行后外层遮罩面板单层柔滑淡入时长（90ms）
+        static let softRestoreFadeDuration: TimeInterval = 0.09
+        /// 柔滑淡入凭证的有效消费窗口（秒）
+        static let softFadeConsumeTTLSeconds: CFTimeInterval = 1.0
+        /// 最长门控拦截安全上限（秒），防止异常缩窗窗口被无限期隐藏
+        static let maxSuppressSafetySeconds: CFTimeInterval = 0.75
+
+        private(set) var entriesByWindowID: [CGWindowID: Entry] = [:]
+        private var pendingSoftFadeDeadlinesByWindowID: [CGWindowID: CFTimeInterval] = [:]
+
+        var isEmpty: Bool { entriesByWindowID.isEmpty }
+        var hasAnyState: Bool { !entriesByWindowID.isEmpty || !pendingSoftFadeDeadlinesByWindowID.isEmpty }
+
+        func isMinimized(_ windowID: CGWindowID) -> Bool {
+            entriesByWindowID[windowID] != nil
+        }
+
+        func hasObservedOffScreen(_ windowID: CGWindowID) -> Bool {
+            entriesByWindowID[windowID]?.hasObservedOffScreen == true
+        }
+
+        mutating func recordMinimized(
+            windowID: CGWindowID,
+            ownerPID: pid_t,
+            preMinimizeSize: CGSize,
+            confirmedMinimized: Bool = false,
+            now: CFTimeInterval
+        ) {
+            pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID)
+            let existing = entriesByWindowID[windowID]
+            let resolvedPID = ownerPID > 0 ? ownerPID : (existing?.ownerPID ?? 0)
+            let resolvedSize: CGSize
+            if let prev = existing,
+               prev.preMinimizeSize.width >= WindowTracker.minimumWindowDimension,
+               prev.preMinimizeSize.height >= WindowTracker.minimumWindowDimension {
+                let currentPlausiblyNormal = preMinimizeSize.width >= prev.preMinimizeSize.width * Self.minimumNormalSizeRatio
+                    && preMinimizeSize.height >= prev.preMinimizeSize.height * Self.minimumNormalSizeRatio
+                resolvedSize = currentPlausiblyNormal ? preMinimizeSize : prev.preMinimizeSize
+            } else {
+                resolvedSize = preMinimizeSize
+            }
+
+            entriesByWindowID[windowID] = Entry(
+                windowID: windowID,
+                ownerPID: resolvedPID,
+                preMinimizeSize: resolvedSize,
+                minimizedAt: existing?.minimizedAt ?? now,
+                hasObservedOffScreen: confirmedMinimized || (existing?.hasObservedOffScreen == true),
+                restoreDetectedAt: nil
+            )
+        }
+
+        mutating func markReadyForRestore(windowID: CGWindowID) {
+            guard var entry = entriesByWindowID[windowID] else { return }
+            entry.hasObservedOffScreen = true
+            entriesByWindowID[windowID] = entry
+        }
+
+        mutating func syncOffScreenWindows(
+            onScreenWindowIDs: Set<CGWindowID>,
+            now: CFTimeInterval = CACurrentMediaTime()
+        ) {
+            if !pendingSoftFadeDeadlinesByWindowID.isEmpty {
+                pendingSoftFadeDeadlinesByWindowID = pendingSoftFadeDeadlinesByWindowID.filter { $0.value > now }
+            }
+            guard !entriesByWindowID.isEmpty else { return }
+            for wid in Array(entriesByWindowID.keys) {
+                guard !onScreenWindowIDs.contains(wid),
+                      var entry = entriesByWindowID[wid] else {
+                    continue
+                }
+                var changed = false
+                if !entry.hasObservedOffScreen {
+                    entry.hasObservedOffScreen = true
+                    changed = true
+                }
+                if entry.restoreDetectedAt != nil {
+                    entry.restoreDetectedAt = nil
+                    changed = true
+                }
+                if changed {
+                    entriesByWindowID[wid] = entry
+                }
+            }
+        }
+
+        mutating func evaluateOnScreen(
+            windowID: CGWindowID,
+            currentSize: CGSize,
+            reduceMotion: Bool = false,
+            now: CFTimeInterval
+        ) -> Evaluation {
+            guard var entry = entriesByWindowID[windowID] else {
+                return .notTracked
+            }
+
+            let hasValidBaseline = entry.preMinimizeSize.width >= WindowTracker.minimumWindowDimension
+                && entry.preMinimizeSize.height >= WindowTracker.minimumWindowDimension
+            let meetsNormalSize: Bool
+            if hasValidBaseline {
+                meetsNormalSize = currentSize.width >= entry.preMinimizeSize.width * Self.minimumNormalSizeRatio
+                    && currentSize.height >= entry.preMinimizeSize.height * Self.minimumNormalSizeRatio
+            } else {
+                meetsNormalSize = true
+            }
+
+            // 若从未真正离开屏幕且尺寸保持正常（例如点击最小化但被系统取消），立即解除门控防误隐藏
+            if !entry.hasObservedOffScreen && meetsNormalSize {
+                entriesByWindowID.removeValue(forKey: windowID)
+                pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID)
+                return .allowWithoutSoftFade
+            }
+
+            // 系统开启“减弱动态效果”时最小化还原瞬间满屏呈现，0ms 直接盖罩避免隐私短暂裸露
+            if reduceMotion && meetsNormalSize {
+                entriesByWindowID.removeValue(forKey: windowID)
+                pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID)
+                return .allowWithoutSoftFade
+            }
+
+            let isFirstDetection = (entry.restoreDetectedAt == nil)
+            let detectedAt = entry.restoreDetectedAt ?? now
+            if isFirstDetection {
+                entry.restoreDetectedAt = detectedAt
+                entriesByWindowID[windowID] = entry
+            }
+
+            let elapsed = max(0, now - detectedAt)
+            if !reduceMotion && elapsed < Self.restoreAnimationDuration {
+                return .suppress(
+                    remainingSeconds: Self.restoreAnimationDuration - elapsed,
+                    isFirstDetection: isFirstDetection
+                )
+            }
+
+            if !meetsNormalSize && elapsed < Self.maxSuppressSafetySeconds {
+                return .suppress(
+                    remainingSeconds: min(0.05, Self.maxSuppressSafetySeconds - elapsed),
+                    isFirstDetection: false
+                )
+            }
+
+            entriesByWindowID.removeValue(forKey: windowID)
+            if reduceMotion {
+                pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID)
+                return .allowWithoutSoftFade
+            }
+            pendingSoftFadeDeadlinesByWindowID[windowID] = now + Self.softFadeConsumeTTLSeconds
+            return .allowWithSoftFade
+        }
+
+        mutating func consumeSoftFadeDuration(
+            for windowID: CGWindowID,
+            now: CFTimeInterval = CACurrentMediaTime()
+        ) -> TimeInterval {
+            guard let deadline = pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID),
+                  deadline > now else {
+                return 0
+            }
+            return Self.softRestoreFadeDuration
+        }
+
+        mutating func removeWindow(_ windowID: CGWindowID) {
+            entriesByWindowID.removeValue(forKey: windowID)
+            pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: windowID)
+        }
+
+        mutating func removeProcess(_ ownerPID: pid_t) {
+            let staleIDs = entriesByWindowID.compactMap { $0.value.ownerPID == ownerPID ? $0.key : nil }
+            for wid in staleIDs {
+                entriesByWindowID.removeValue(forKey: wid)
+                pendingSoftFadeDeadlinesByWindowID.removeValue(forKey: wid)
+            }
+        }
+
+        mutating func reset() {
+            entriesByWindowID.removeAll()
+            pendingSoftFadeDeadlinesByWindowID.removeAll()
+        }
+    }
+
+    // MARK: - 硬件光标事件直推 + 极轻刷新率自适应输出前瞻拖拽预测器
+
+    private struct DragTranslationPredictor {
+        struct AxisVelocityTracker {
+            struct Sample {
+                let time: CFTimeInterval
+                let position: CGFloat
+            }
+
+            static let windowSeconds: CFTimeInterval = 0.022
+            static let minSpanSeconds: CFTimeInterval = 0.009
+            static let significantMoveThreshold: CGFloat = 0.5
+            static let stopDecayStartSeconds: CFTimeInterval = 0.012
+            static let stopZeroSeconds: CFTimeInterval = 0.018
+            static let minEffectiveVelocity: CGFloat = 60.0
+            static let fullEffectiveVelocity: CGFloat = 220.0
+            static let defaultOutputLeadSeconds: CFTimeInterval = 0.0085
+            static let maxOutputLead: CGFloat = 56.0
+            static let leadRiseTimeConstant: CFTimeInterval = 0.006
+            static let leadFallTimeConstant: CFTimeInterval = 0.0045
+            static let clearDecelRecentRatio: CGFloat = 0.65
+            static let sharpDecelPacketRatio: CGFloat = 0.38
+
+            private var samples: [Sample] = []
+            private var lastSignificantPosition: CGFloat
+            private var lastSignificantMoveTime: CFTimeInterval
+            private(set) var direction: Int = 0
+            private var lastReversalTime: CFTimeInterval = -.infinity
+            private var smoothedLead: CGFloat = 0
+
+            init(initialPosition: CGFloat, now: CFTimeInterval) {
+                self.samples = [Sample(time: now, position: initialPosition)]
+                self.lastSignificantPosition = initialPosition
+                self.lastSignificantMoveTime = now
+                self.direction = 0
+                self.lastReversalTime = -.infinity
+                self.smoothedLead = 0
+            }
+
+            mutating func reset(to position: CGFloat, now: CFTimeInterval) {
+                samples = [Sample(time: now, position: position)]
+                lastSignificantPosition = position
+                lastSignificantMoveTime = now
+                direction = 0
+                lastReversalTime = -.infinity
+                smoothedLead = 0
+            }
+
+            func isInRecentReversalWindow(now: CFTimeInterval, windowSeconds: CFTimeInterval = 0.045) -> Bool {
+                lastReversalTime.isFinite && (now - lastReversalTime) <= windowSeconds
+            }
+
+            mutating func recordSample(position: CGFloat, now: CFTimeInterval) {
+                let deltaFromSignificant = position - lastSignificantPosition
+                var didReverseDirection = false
+
+                if abs(deltaFromSignificant) >= Self.significantMoveThreshold {
+                    let newDirection = deltaFromSignificant > 0 ? 1 : -1
+                    if direction != 0 && direction != newDirection {
+                        didReverseDirection = true
+                        lastReversalTime = now
+                        smoothedLead = 0
+                    }
+                    direction = newDirection
+                    lastSignificantPosition = position
+                    lastSignificantMoveTime = now
+                }
+
+                if didReverseDirection {
+                    if let pivot = samples.last, pivot.time < now, (now - pivot.time) <= 0.020 {
+                        samples = [pivot, Sample(time: now, position: position)]
+                    } else {
+                        samples = [Sample(time: now, position: position)]
+                    }
+                    return
+                }
+
+                if let last = samples.last {
+                    if abs(position - last.position) >= 0.01 {
+                        if now > last.time {
+                            samples.append(Sample(time: now, position: position))
+                        } else {
+                            samples[samples.count - 1] = Sample(time: now, position: position)
+                        }
+                    }
+                } else {
+                    samples.append(Sample(time: now, position: position))
+                }
+                pruneSamples(now: now)
+            }
+
+            mutating func computeOutputLead(
+                now: CFTimeInterval,
+                dt: CFTimeInterval,
+                realStallScale: CGFloat,
+                outputLeadSeconds: CFTimeInterval = Self.defaultOutputLeadSeconds
+            ) -> CGFloat {
+                let idleTime = now - lastSignificantMoveTime
+                if idleTime >= Self.stopZeroSeconds || direction == 0 || realStallScale <= 0 {
+                    smoothedLead = 0
+                    if idleTime >= Self.stopZeroSeconds {
+                        direction = 0
+                    }
+                    return 0
+                }
+
+                let stopDecay: CGFloat
+                if idleTime <= Self.stopDecayStartSeconds {
+                    stopDecay = 1.0
+                } else {
+                    let progress = (idleTime - Self.stopDecayStartSeconds)
+                        / (Self.stopZeroSeconds - Self.stopDecayStartSeconds)
+                    stopDecay = CGFloat(max(0, 1.0 - progress))
+                }
+
+                if stopDecay < 1.0 {
+                    if smoothedLead == 0 {
+                        return 0
+                    }
+                    smoothedLead *= stopDecay * realStallScale
+                    if abs(smoothedLead) < 0.25 {
+                        smoothedLead = 0
+                    }
+                    return smoothedLead
+                }
+
+                pruneSamples(now: now)
+                guard let first = samples.first, let last = samples.last else {
+                    smoothedLead = 0
+                    return 0
+                }
+
+                let span = last.time - first.time
+                guard span >= Self.minSpanSeconds else {
+                    if realStallScale < 1.0 && smoothedLead != 0 {
+                        let alpha = CGFloat(1.0 - exp(-dt / Self.leadFallTimeConstant))
+                        smoothedLead += (0 - smoothedLead) * alpha
+                        if abs(smoothedLead) < 0.25 { smoothedLead = 0 }
+                    }
+                    return smoothedLead
+                }
+
+                let dirSign = CGFloat(direction)
+                let vFull = (last.position - first.position) / CGFloat(span)
+                guard vFull * dirSign > 0 else {
+                    smoothedLead = 0
+                    return 0
+                }
+
+                var effectiveVelocity = vFull
+                var clearlyDecelerating = false
+
+                // 近端滑动子窗增速/减速判定：急刹时立即收窄前瞻，防止停手前过冲
+                if samples.count >= 3 {
+                    var recentAnchorIndex: Int?
+                    for idx in stride(from: samples.count - 2, through: 0, by: -1) {
+                        if last.time - samples[idx].time >= Self.minSpanSeconds {
+                            recentAnchorIndex = idx
+                            break
+                        }
+                    }
+                    if let anchorIdx = recentAnchorIndex {
+                        let recentSpan = last.time - samples[anchorIdx].time
+                        let vRecent = (last.position - samples[anchorIdx].position) / CGFloat(recentSpan)
+                        if vRecent * dirSign <= 0 {
+                            smoothedLead = 0
+                            return 0
+                        }
+                        if abs(vRecent) < abs(vFull) * Self.clearDecelRecentRatio {
+                            clearlyDecelerating = true
+                            effectiveVelocity = vRecent
+                        } else if abs(vRecent) <= abs(vFull) * 2.0 {
+                            // 覆盖温和减速与全段加速区间，优先采用更新的近端速度消除加速滞后
+                            effectiveVelocity = vRecent
+                        } else {
+                            effectiveVelocity = vFull * 2.0
+                        }
+                    }
+                }
+
+                // 末包骤降速检测：当最后一个硬件采样包速率跌破 38% 时按 1.52 倍封顶防过冲
+                if samples.count >= 2 {
+                    let prev = samples[samples.count - 2]
+                    let lastHopSpan = last.time - prev.time
+                    if lastHopSpan >= 0.007 {
+                        let vLastPacket = (last.position - prev.position) / CGFloat(lastHopSpan)
+                        if vLastPacket * dirSign <= 0 {
+                            smoothedLead = 0
+                            return 0
+                        }
+                        if abs(vLastPacket) < abs(effectiveVelocity) * Self.sharpDecelPacketRatio {
+                            let cappedMag = min(abs(effectiveVelocity), abs(vLastPacket) * 1.52)
+                            effectiveVelocity = dirSign * cappedMag
+                            clearlyDecelerating = true
+                        }
+                    }
+                }
+
+                let speed = abs(effectiveVelocity)
+                let rawLead: CGFloat
+                if speed <= Self.minEffectiveVelocity {
+                    rawLead = 0
+                } else {
+                    let deadzoneScale: CGFloat
+                    if speed >= Self.fullEffectiveVelocity {
+                        deadzoneScale = 1.0
+                    } else {
+                        deadzoneScale = (speed - Self.minEffectiveVelocity)
+                            / (Self.fullEffectiveVelocity - Self.minEffectiveVelocity)
+                    }
+                    let unclamped = effectiveVelocity * outputLeadSeconds * deadzoneScale * realStallScale
+                    rawLead = max(-Self.maxOutputLead, min(Self.maxOutputLead, unclamped))
+                }
+
+                // 加速快速跟进（6ms），减速与急刹极速回落（4.5ms）防停手回弹
+                let tc: CFTimeInterval = (clearlyDecelerating || abs(rawLead) < abs(smoothedLead) || realStallScale < 1.0)
+                    ? Self.leadFallTimeConstant
+                    : Self.leadRiseTimeConstant
+                let alpha = CGFloat(1.0 - exp(-dt / tc))
+                smoothedLead += (rawLead - smoothedLead) * alpha
+                if abs(smoothedLead) < 0.25 {
+                    smoothedLead = 0
+                }
+                return smoothedLead
+            }
+
+            private mutating func pruneSamples(now: CFTimeInterval) {
+                while samples.count > 2, (now - samples[1].time) > Self.windowSeconds {
+                    samples.removeFirst()
+                }
+                let maxAnchorAge = Self.windowSeconds + Self.minSpanSeconds
+                while samples.count > 1, (now - samples[0].time) > maxAnchorAge {
+                    samples.removeFirst()
+                }
+                if samples.count > 24 {
+                    samples.removeFirst(samples.count - 24)
+                }
+            }
+        }
+
+        struct AnchorState {
+            let windowID: CGWindowID
+            var initialAnchorOffset: CGPoint
+            var anchorOffset: CGPoint
+            var initialRealOrigin: CGPoint
+            var initialMouseLocation: CGPoint
+            var lastRealOrigin: CGPoint
+            var isConfirmedTranslating: Bool
+            var lastRealMoveTimeX: CFTimeInterval
+            var lastRealMoveTimeY: CFTimeInterval
+            /// 单轴鼠标与实窗产生偏离的起始时刻（0 表示未偏离），用于精准识别撞墙且避免直角拐弯首帧误判
+            var divergenceStartTimeX: CFTimeInterval = 0
+            var divergenceStartTimeY: CFTimeInterval = 0
+            var isWallReanchoringX: Bool
+            var isWallReanchoringY: Bool
+            var wallReanchorResidualX: CGFloat = 0
+            var wallReanchorResidualY: CGFloat = 0
+            var isWallClampedX: Bool
+            var isWallClampedY: Bool
+            var velocityTrackerX: AxisVelocityTracker
+            var velocityTrackerY: AxisVelocityTracker
+            var lastSampleTime: CFTimeInterval
+            var lastPredictedOffset: CGVector
+
+            static func make(
+                windowID: CGWindowID,
+                windowOrigin: CGPoint,
+                mouseLocation: CGPoint,
+                confirmedTranslating: Bool,
+                now: CFTimeInterval
+            ) -> AnchorState {
+                let offset = CGPoint(
+                    x: windowOrigin.x - mouseLocation.x,
+                    y: windowOrigin.y - mouseLocation.y
+                )
+                return AnchorState(
+                    windowID: windowID,
+                    initialAnchorOffset: offset,
+                    anchorOffset: offset,
+                    initialRealOrigin: windowOrigin,
+                    initialMouseLocation: mouseLocation,
+                    lastRealOrigin: windowOrigin,
+                    isConfirmedTranslating: confirmedTranslating,
+                    lastRealMoveTimeX: now,
+                    lastRealMoveTimeY: now,
+                    divergenceStartTimeX: 0,
+                    divergenceStartTimeY: 0,
+                    isWallReanchoringX: false,
+                    isWallReanchoringY: false,
+                    isWallClampedX: false,
+                    isWallClampedY: false,
+                    velocityTrackerX: AxisVelocityTracker(initialPosition: mouseLocation.x, now: now),
+                    velocityTrackerY: AxisVelocityTracker(initialPosition: mouseLocation.y, now: now),
+                    lastSampleTime: now,
+                    lastPredictedOffset: .zero
+                )
+            }
+        }
+
+        /// 单轴总预测偏移安全上限（pt）：放宽至 240pt 仅防异常坐标跳变，绝不截断高速甩窗时的正常抓点对齐基线
+        static let maxOffset: CGFloat = 240.0
+        /// 单轴鼠标与实窗持续偏离超过该时长且窗口拒绝跟随时判定撞墙（菜单栏/屏幕边缘）
+        static let wallReanchorSeconds: CFTimeInterval = 0.040
+        /// 实窗短暂无新坐标时的前瞻预衰减起点与归零点（秒，略高于 50ms 平稳校验周期避免正常直推误衰减）
+        static let realStallPreDecayStartSeconds: CFTimeInterval = 0.056
+        static let realStallPreDecayZeroSeconds: CFTimeInterval = 0.068
+        /// 触发撞墙平滑重锚的最小分歧阈值（pt）
+        static let wallDivergenceThreshold: CGFloat = 2.0
+        /// 撞墙重锚残差指数衰减时间常数（15ms，平滑贴回不生硬跳变）
+        static let wallReanchorTimeConstant: CFTimeInterval = 0.015
+        /// 确认进入平移拖拽态的最小实窗位移阈值（pt）
+        static let translationConfirmThreshold: CGFloat = 1.0
+
+        private var state: AnchorState?
+        private var isLockedAsResize = false
+
+        var hasAnyState: Bool { state != nil || isLockedAsResize }
+        /// 是否已真正确认正在平移或缩放受保护窗口（普通划选文字/拖滚动条时为 false）
+        var isActivelyManipulatingWindow: Bool {
+            isLockedAsResize || (state?.isConfirmedTranslating == true)
+        }
+        /// 是否已确认纯平移且允许由鼠标拖动事件 0 等待直推遮罩原点
+        var canUseImmediateMousePush: Bool {
+            !isLockedAsResize && (state?.isConfirmedTranslating == true)
+        }
+        /// 任意轴是否正处于疑似撞墙、平滑贴回或贴墙锁定态（此时需满帧校验，禁止节流）
+        var isWallActiveOnAnyAxis: Bool {
+            guard let state else { return false }
+            return state.divergenceStartTimeX > 0
+                || state.divergenceStartTimeY > 0
+                || state.isWallReanchoringX
+                || state.isWallReanchoringY
+                || state.isWallClampedX
+                || state.isWallClampedY
+        }
+        var targetWindowID: CGWindowID? { state?.windowID }
+        var hasActivePrediction: Bool { (state?.lastPredictedOffset ?? .zero) != .zero }
+
+        func hadPreviousPrediction(for windowID: CGWindowID) -> Bool {
+            guard let state, state.windowID == windowID else { return false }
+            return state.lastPredictedOffset != .zero
+        }
+
+        func matchesTarget(_ windowID: CGWindowID) -> Bool {
+            state?.windowID == windowID
+        }
+
+        mutating func beginPress(
+            hitWindowID: CGWindowID?,
+            windowOrigin: CGPoint?,
+            mouseLocation: CGPoint,
+            now: CFTimeInterval
+        ) {
+            isLockedAsResize = false
+            guard let hitWindowID, let windowOrigin else {
+                state = nil
+                return
+            }
+            state = AnchorState.make(
+                windowID: hitWindowID,
+                windowOrigin: windowOrigin,
+                mouseLocation: mouseLocation,
+                confirmedTranslating: false,
+                now: now
+            )
+        }
+
+        mutating func lockAsResize() {
+            isLockedAsResize = true
+            state = nil
+        }
+
+        /// 针对未捕获到 leftMouseDown（如触控板三指拖移或边缘快速起拖）的迟到平移认领
+        mutating func tryClaimLateTranslation(
+            windowID: CGWindowID,
+            windowFrame: CGRect,
+            realDX: CGFloat,
+            realDY: CGFloat,
+            currentMouse: CGPoint,
+            previousMouse: CGPoint?,
+            allowNearWindowFallback: Bool,
+            now: CFTimeInterval
+        ) -> Bool {
+            guard !isLockedAsResize, state == nil else { return false }
+            guard abs(realDX) >= Self.translationConfirmThreshold
+                    || abs(realDY) >= Self.translationConfirmThreshold else {
+                return false
+            }
+
+            let mouseDX = previousMouse.map { currentMouse.x - $0.x } ?? 0
+            let mouseDY = previousMouse.map { currentMouse.y - $0.y } ?? 0
+            let dot = realDX * mouseDX + realDY * mouseDY
+            let mouseMoved = abs(mouseDX) >= 0.5 || abs(mouseDY) >= 0.5
+            let mouseNearWindow = windowFrame.insetBy(dx: -16, dy: -16).contains(currentMouse)
+            let directionMatched = mouseMoved && dot > 0
+
+            guard directionMatched || (allowNearWindowFallback && mouseNearWindow) else {
+                return false
+            }
+
+            state = AnchorState.make(
+                windowID: windowID,
+                windowOrigin: windowFrame.origin,
+                mouseLocation: currentMouse,
+                confirmedTranslating: true,
+                now: now
+            )
+            return true
+        }
+
+        mutating func predictFrame(
+            windowID: CGWindowID,
+            realAppKitFrame: CGRect,
+            currentMouse: CGPoint,
+            outputLeadSeconds: CFTimeInterval,
+            now: CFTimeInterval
+        ) -> CGRect {
+            guard !isLockedAsResize else { return realAppKitFrame }
+
+            guard var state, state.windowID == windowID else {
+                self.state = AnchorState.make(
+                    windowID: windowID,
+                    windowOrigin: realAppKitFrame.origin,
+                    mouseLocation: currentMouse,
+                    confirmedTranslating: false,
+                    now: now
+                )
+                return realAppKitFrame
+            }
+
+            let dt = max(0.001, min(0.080, now - state.lastSampleTime))
+            let realDX = realAppKitFrame.origin.x - state.lastRealOrigin.x
+            let realDY = realAppKitFrame.origin.y - state.lastRealOrigin.y
+
+            if !state.isConfirmedTranslating {
+                let totalRealDX = realAppKitFrame.origin.x - state.initialRealOrigin.x
+                let totalRealDY = realAppKitFrame.origin.y - state.initialRealOrigin.y
+                let totalMouseDX = currentMouse.x - state.initialMouseLocation.x
+                let totalMouseDY = currentMouse.y - state.initialMouseLocation.y
+
+                // 尚未出现明显移动前同步微调抓点基准，防止点击轻微抖动引入固定偏置
+                if hypot(totalMouseDX, totalMouseDY) < 1.5
+                    && abs(totalRealDX) < 0.5
+                    && abs(totalRealDY) < 0.5 {
+                    let calibratedOffset = CGPoint(
+                        x: realAppKitFrame.origin.x - currentMouse.x,
+                        y: realAppKitFrame.origin.y - currentMouse.y
+                    )
+                    state.initialAnchorOffset = calibratedOffset
+                    state.anchorOffset = calibratedOffset
+                    state.initialRealOrigin = realAppKitFrame.origin
+                    state.initialMouseLocation = currentMouse
+                    state.lastRealOrigin = realAppKitFrame.origin
+                    state.lastRealMoveTimeX = now
+                    state.lastRealMoveTimeY = now
+                    state.velocityTrackerX.reset(to: currentMouse.x, now: now)
+                    state.velocityTrackerY.reset(to: currentMouse.y, now: now)
+                    state.lastSampleTime = now
+                    state.lastPredictedOffset = .zero
+                    self.state = state
+                    return realAppKitFrame
+                }
+
+                let movedEnough = abs(totalRealDX) >= Self.translationConfirmThreshold
+                    || abs(totalRealDY) >= Self.translationConfirmThreshold
+                let dot = totalRealDX * totalMouseDX + totalRealDY * totalMouseDY
+                let conflictX = abs(totalRealDX) >= 2.0 && abs(totalMouseDX) >= 2.0 && (totalRealDX * totalMouseDX < 0)
+                let conflictY = abs(totalRealDY) >= 2.0 && abs(totalMouseDY) >= 2.0 && (totalRealDY * totalMouseDY < 0)
+
+                if movedEnough && dot > 0 && !conflictX && !conflictY {
+                    state.isConfirmedTranslating = true
+                    if abs(totalRealDX) >= 0.5 {
+                        state.lastRealMoveTimeX = now
+                    } else if abs(totalMouseDX) >= 4.0 {
+                        state.anchorOffset.x = realAppKitFrame.origin.x - currentMouse.x
+                        state.velocityTrackerX.reset(to: currentMouse.x, now: now)
+                    }
+                    if abs(totalRealDY) >= 0.5 {
+                        state.lastRealMoveTimeY = now
+                    } else if abs(totalMouseDY) >= 4.0 {
+                        state.anchorOffset.y = realAppKitFrame.origin.y - currentMouse.y
+                        state.velocityTrackerY.reset(to: currentMouse.y, now: now)
+                    }
+                } else {
+                    state.velocityTrackerX.recordSample(position: currentMouse.x, now: now)
+                    state.velocityTrackerY.recordSample(position: currentMouse.y, now: now)
+                    state.lastRealOrigin = realAppKitFrame.origin
+                    state.lastSampleTime = now
+                    state.lastPredictedOffset = .zero
+                    self.state = state
+                    return realAppKitFrame
+                }
+            }
+
+            let reanchorDecay = CGFloat(exp(-dt / Self.wallReanchorTimeConstant))
+            let predictX = Self.stepAxis(
+                realOrigin: realAppKitFrame.origin.x,
+                realDelta: realDX,
+                currentMouse: currentMouse.x,
+                initialAnchorOffset: state.initialAnchorOffset.x,
+                anchorOffset: &state.anchorOffset.x,
+                lastRealMoveTime: &state.lastRealMoveTimeX,
+                divergenceStartTime: &state.divergenceStartTimeX,
+                isWallReanchoring: &state.isWallReanchoringX,
+                wallReanchorResidual: &state.wallReanchorResidualX,
+                isWallClamped: &state.isWallClampedX,
+                velocityTracker: &state.velocityTrackerX,
+                reanchorDecay: reanchorDecay,
+                outputLeadSeconds: outputLeadSeconds,
+                dt: dt,
+                now: now
+            )
+            let predictY = Self.stepAxis(
+                realOrigin: realAppKitFrame.origin.y,
+                realDelta: realDY,
+                currentMouse: currentMouse.y,
+                initialAnchorOffset: state.initialAnchorOffset.y,
+                anchorOffset: &state.anchorOffset.y,
+                lastRealMoveTime: &state.lastRealMoveTimeY,
+                divergenceStartTime: &state.divergenceStartTimeY,
+                isWallReanchoring: &state.isWallReanchoringY,
+                wallReanchorResidual: &state.wallReanchorResidualY,
+                isWallClamped: &state.isWallClampedY,
+                velocityTracker: &state.velocityTrackerY,
+                reanchorDecay: reanchorDecay,
+                outputLeadSeconds: outputLeadSeconds,
+                dt: dt,
+                now: now
+            )
+
+            state.lastRealOrigin = realAppKitFrame.origin
+            state.lastSampleTime = now
+            state.lastPredictedOffset = CGVector(dx: predictX, dy: predictY)
+            self.state = state
+
+            guard predictX != 0 || predictY != 0 else { return realAppKitFrame }
+            return CGRect(
+                x: realAppKitFrame.origin.x + predictX,
+                y: realAppKitFrame.origin.y + predictY,
+                width: realAppKitFrame.width,
+                height: realAppKitFrame.height
+            )
+        }
+
+        private static func stepAxis(
+            realOrigin: CGFloat,
+            realDelta: CGFloat,
+            currentMouse: CGFloat,
+            initialAnchorOffset: CGFloat,
+            anchorOffset: inout CGFloat,
+            lastRealMoveTime: inout CFTimeInterval,
+            divergenceStartTime: inout CFTimeInterval,
+            isWallReanchoring: inout Bool,
+            wallReanchorResidual: inout CGFloat,
+            isWallClamped: inout Bool,
+            velocityTracker: inout AxisVelocityTracker,
+            reanchorDecay: CGFloat,
+            outputLeadSeconds: CFTimeInterval,
+            dt: CFTimeInterval,
+            now: CFTimeInterval
+        ) -> CGFloat {
+            let realOffset = realOrigin - currentMouse
+            velocityTracker.recordSample(position: currentMouse, now: now)
+
+            if abs(realDelta) >= 0.5 {
+                lastRealMoveTime = now
+                divergenceStartTime = 0
+                if isWallClamped || isWallReanchoring {
+                    isWallClamped = false
+                    isWallReanchoring = false
+                    wallReanchorResidual = 0
+                    let candidateDelta = currentMouse + initialAnchorOffset - realOrigin
+                    if candidateDelta * realDelta > 0 && abs(candidateDelta) <= Self.maxOffset {
+                        anchorOffset = initialAnchorOffset
+                    } else {
+                        anchorOffset = realOffset
+                    }
+                    velocityTracker.reset(to: currentMouse, now: now)
+                }
+            } else if abs(realDelta) >= 0.25 && !isWallClamped {
+                lastRealMoveTime = now
+                divergenceStartTime = 0
+            }
+
+            if isWallClamped {
+                anchorOffset = realOffset
+                wallReanchorResidual = 0
+                divergenceStartTime = 0
+                velocityTracker.reset(to: currentMouse, now: now)
+                return 0
+            }
+
+            var baselineDelta = currentMouse + anchorOffset - realOrigin
+
+            // 180° 急转弯窗口保护：防止窗口尚未跟上反向瞬间的反向基准偏移被误当成撞墙或反向拉扯
+            let isExpectedReversalLag = velocityTracker.isInRecentReversalWindow(now: now)
+                && velocityTracker.direction != 0
+                && (baselineDelta * CGFloat(velocityTracker.direction) < 0)
+            if isExpectedReversalLag {
+                if abs(realDelta) >= 0.5 && (realDelta * CGFloat(velocityTracker.direction) < -0.5) {
+                    baselineDelta = 0
+                }
+            }
+
+            // 单轴撞墙检测：仅统计“鼠标与窗口产生偏离且窗口拒绝跟随”的持续时长，彻底消除直角拐弯首帧误判
+            if !isWallReanchoring && !isExpectedReversalLag && abs(baselineDelta) >= Self.wallDivergenceThreshold {
+                if divergenceStartTime <= 0 {
+                    divergenceStartTime = now
+                }
+                if (now - divergenceStartTime) >= Self.wallReanchorSeconds {
+                    isWallReanchoring = true
+                    divergenceStartTime = 0
+                    wallReanchorResidual = max(-Self.maxOffset, min(Self.maxOffset, baselineDelta))
+                    anchorOffset = realOffset
+                }
+            } else if !isWallReanchoring {
+                divergenceStartTime = 0
+            }
+
+            if isWallReanchoring {
+                velocityTracker.reset(to: currentMouse, now: now)
+                wallReanchorResidual *= reanchorDecay
+                if abs(wallReanchorResidual) <= 0.25 {
+                    wallReanchorResidual = 0
+                    isWallReanchoring = false
+                    isWallClamped = true
+                    return 0
+                }
+                return wallReanchorResidual
+            }
+
+            // 若刚在该轴起步产生偏离（如横拖后直角拐弯），停滞预衰减从偏离起点算起，不因旧轴静止时间砍掉起步前瞻
+            let rawRealIdle = max(0, now - lastRealMoveTime)
+            let effectiveStall = divergenceStartTime > 0
+                ? min(rawRealIdle, max(0, now - divergenceStartTime))
+                : rawRealIdle
+            let realStallScale: CGFloat
+            if effectiveStall <= Self.realStallPreDecayStartSeconds {
+                realStallScale = 1.0
+            } else if effectiveStall >= Self.realStallPreDecayZeroSeconds {
+                realStallScale = 0
+            } else {
+                let progress = (effectiveStall - Self.realStallPreDecayStartSeconds)
+                    / (Self.realStallPreDecayZeroSeconds - Self.realStallPreDecayStartSeconds)
+                realStallScale = CGFloat(max(0, 1.0 - progress))
+            }
+
+            var outputLead = velocityTracker.computeOutputLead(
+                now: now,
+                dt: dt,
+                realStallScale: realStallScale,
+                outputLeadSeconds: outputLeadSeconds
+            )
+
+            let isExpectedLeadReversalLag = velocityTracker.isInRecentReversalWindow(now: now)
+                && velocityTracker.direction != 0
+                && (outputLead * CGFloat(velocityTracker.direction) < 0)
+            if isExpectedLeadReversalLag
+                || (abs(realDelta) >= 0.5 && (realDelta * outputLead < -0.5)) {
+                outputLead = 0
+                velocityTracker.reset(to: currentMouse, now: now)
+            }
+
+            var predicted = max(-Self.maxOffset, min(Self.maxOffset, baselineDelta + outputLead))
+            if abs(predicted) < 0.25 {
+                predicted = 0
+            }
+            return predicted
+        }
+
+        /// 鼠标拖动事件到达时的 0 等待同步直推：不查询全系统窗口表，直接基于最新硬件鼠标坐标 + 抓点基线 + 极轻前瞻计算遮罩位置
+        mutating func predictImmediateDragFrame(
+            windowSize: CGSize,
+            currentMouse: CGPoint,
+            outputLeadSeconds: CFTimeInterval,
+            now: CFTimeInterval
+        ) -> (windowID: CGWindowID, frame: CGRect)? {
+            guard !isLockedAsResize, var state, state.isConfirmedTranslating else {
+                return nil
+            }
+
+            let dt = max(0.001, min(0.050, now - state.lastSampleTime))
+            let targetX = Self.stepImmediateAxis(
+                lastRealOrigin: state.lastRealOrigin.x,
+                currentMouse: currentMouse.x,
+                anchorOffset: state.anchorOffset.x,
+                isWallReanchoring: state.isWallReanchoringX,
+                wallReanchorResidual: state.wallReanchorResidualX,
+                isWallClamped: state.isWallClampedX,
+                velocityTracker: &state.velocityTrackerX,
+                outputLeadSeconds: outputLeadSeconds,
+                dt: dt,
+                now: now
+            )
+            let targetY = Self.stepImmediateAxis(
+                lastRealOrigin: state.lastRealOrigin.y,
+                currentMouse: currentMouse.y,
+                anchorOffset: state.anchorOffset.y,
+                isWallReanchoring: state.isWallReanchoringY,
+                wallReanchorResidual: state.wallReanchorResidualY,
+                isWallClamped: state.isWallClampedY,
+                velocityTracker: &state.velocityTrackerY,
+                outputLeadSeconds: outputLeadSeconds,
+                dt: dt,
+                now: now
+            )
+
+            state.lastSampleTime = now
+            state.lastPredictedOffset = CGVector(
+                dx: targetX - state.lastRealOrigin.x,
+                dy: targetY - state.lastRealOrigin.y
+            )
+            self.state = state
+
+            return (
+                state.windowID,
+                CGRect(origin: CGPoint(x: targetX, y: targetY), size: windowSize)
+            )
+        }
+
+        private static func stepImmediateAxis(
+            lastRealOrigin: CGFloat,
+            currentMouse: CGFloat,
+            anchorOffset: CGFloat,
+            isWallReanchoring: Bool,
+            wallReanchorResidual: CGFloat,
+            isWallClamped: Bool,
+            velocityTracker: inout AxisVelocityTracker,
+            outputLeadSeconds: CFTimeInterval,
+            dt: CFTimeInterval,
+            now: CFTimeInterval
+        ) -> CGFloat {
+            velocityTracker.recordSample(position: currentMouse, now: now)
+            if isWallClamped {
+                velocityTracker.reset(to: currentMouse, now: now)
+                return lastRealOrigin
+            }
+            if isWallReanchoring {
+                velocityTracker.reset(to: currentMouse, now: now)
+                return lastRealOrigin + wallReanchorResidual
+            }
+
+            let rawBaseline = currentMouse + anchorOffset - lastRealOrigin
+            var outputLead = velocityTracker.computeOutputLead(
+                now: now,
+                dt: dt,
+                realStallScale: 1.0,
+                outputLeadSeconds: outputLeadSeconds
+            )
+            let isExpectedLeadReversalLag = velocityTracker.isInRecentReversalWindow(now: now)
+                && velocityTracker.direction != 0
+                && (outputLead * CGFloat(velocityTracker.direction) < 0)
+            if isExpectedLeadReversalLag {
+                outputLead = 0
+                velocityTracker.reset(to: currentMouse, now: now)
+            }
+
+            let clampedOffset = max(-Self.maxOffset, min(Self.maxOffset, rawBaseline + outputLead))
+            return lastRealOrigin + clampedOffset
+        }
+
+        mutating func reset() {
+            state = nil
+            isLockedAsResize = false
+        }
+    }
+
+    /// 每个目标进程的辅助功能观察者
+    @ObservationIgnored
+    private var observersByPID: [pid_t: AXObserver] = [:]
+    /// 受保护运行进程轻量缓存表（仅在应用启停、规则变更或新进程抢捕时维护，平时只有 2~3 条）
+    @ObservationIgnored
+    private var targetAppsByPID: [pid_t: RunningTargetAppInfo] = [:]
+    /// 已在全量快照中检阅过且本轮无需盖罩（如 Chrome 工作标签页或非标准透明辅助窗）的在屏窗口集合
+    @ObservationIgnored
+    private var inspectedUnmatchedOnScreenWindowIDs: Set<CGWindowID> = []
+    /// 浏览器后台轻量标题比对缓存（标题无变化时不唤醒刷新引擎、不跑全量快照）
+    @ObservationIgnored
+    private var lastBrowserTitleFingerprintByPID: [pid_t: [String]] = [:]
     /// 已挂载窗口级通知的窗口元素集合，避免重复注册
     @ObservationIgnored
     private var observedWindowsByPID: [pid_t: Set<AXUIElement>] = [:]
     /// 整应用模式主窗口编号稳定记忆表（防止微信主窗最小化或弹出大图预览窗时副窗夺走主窗身份）
     @ObservationIgnored
     private var rememberedMainWindowIDByPID: [pid_t: CGWindowID] = [:]
-    /// 整应用已认证窗口元数据记忆表（跨越最小化与空间切换，支持还原首帧 0ms 直接复活）
+    /// 已认证受保护窗口元数据记忆表（跨越最小化与空间切换，支持整应用与浏览器双模式还原首帧 0ms 直接复活）
     @ObservationIgnored
-    private var rememberedWholeAppWindowMetaByID: [CGWindowID: RememberedWholeAppWindowMeta] = [:]
+    private var rememberedProtectedWindowMetaByID: [CGWindowID: RememberedProtectedWindowMeta] = [:]
     /// 最小化按钮中心相对于窗口左上角 (minX, maxY) 的稳定偏移缓存（彻底免疫拖动后 Qt 按钮绝对坐标滞后偏移）
     @ObservationIgnored
     private var cachedMinimizeButtonOffsetByWindowID: [CGWindowID: CGSize] = [:]
     /// 窗口静态业务资格缓存（窗口消失后自动回收，冷启动属性未就绪时绝不缓存拒绝结果）
     @ObservationIgnored
     private var verifiedWindowKindByID: [CGWindowID: VerifiedWindowKind] = [:]
-    /// 正在执行最小化动画的窗口预隐藏截止时间（防止窗口飞进程序坞时遮罩僵在原地）
+    /// 正在执行最小化动画的窗口预隐藏记录（防止窗口飞进程序坞时遮罩僵在原地）
     @ObservationIgnored
-    private var pendingMinimizingWindows: [CGWindowID: CFTimeInterval] = [:]
+    private var pendingMinimizingWindows: [CGWindowID: PendingMinimizeEntry] = [:]
+    /// 最小化还原动画门控状态机
+    @ObservationIgnored
+    private var minimizeRestoreGate = MinimizeRestoreGate()
+    /// 最小化还原门控定时兜底唤醒任务
+    @ObservationIgnored
+    private var minimizeRestoreWakeTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var minimizeRestoreWakeTargetTime: CFTimeInterval = 0
+    /// 复活后浏览器单窗异步复核任务表
+    @ObservationIgnored
+    private var revivalBrowserVerifyTasksByWindowID: [CGWindowID: Task<Void, Never>] = [:]
+    /// 复活后整应用进程补挂窗口监听异步任务表
+    @ObservationIgnored
+    private var revivalWholeAppReconcileTasksByPID: [pid_t: Task<Void, Never>] = [:]
     /// 已确认为非受保护目标的运行进程缓存，供快轨在毫秒级抢捕刚冷启动的目标新进程
     @ObservationIgnored
     private var knownNonTargetPIDs: Set<pid_t> = []
@@ -160,11 +1189,24 @@ public final class WindowTracker {
     @ObservationIgnored
     private var isDraggingMouse = false
     @ObservationIgnored
-    private var dragCandidateWindowID: CGWindowID?
+    private var sawHardwareLeftButtonDuringDrag = false
     @ObservationIgnored
-    private var dragTranslationState: DragTranslationState?
+    private var lastLeftMouseDraggedEventAt: CFTimeInterval = 0
+    @ObservationIgnored
+    private var hardwareMouseUpConsumedAt: CFTimeInterval = 0
+    @ObservationIgnored
+    private var lastLeftMouseEventLocation: CGPoint?
+    @ObservationIgnored
+    private var lastLeftMouseEventAt: CFTimeInterval = 0
+    @ObservationIgnored
+    private var previousMouseLocationForClaim: CGPoint?
+    @ObservationIgnored
+    private var dragTranslationPredictor = DragTranslationPredictor()
     @ObservationIgnored
     private var lastDragGeometryChangeTime: CFTimeInterval = 0
+    /// 上一次完整执行窗口表快轨校验的时间戳（平稳拖拽期间按 25ms 节流校验，释放主线程给鼠标事件直推）
+    @ObservationIgnored
+    private var lastVerifiedFastSyncAt: CFTimeInterval = 0
     @ObservationIgnored
     private var armedMinimizeButton: ArmedMinimizeButton?
     /// 脉冲与拖拽期内全量核验节流时间戳，既毫秒级捕获新窗现身又防止高频跨进程阻塞
@@ -204,13 +1246,11 @@ public final class WindowTracker {
         AppLogger.tracker.notice("窗口追踪引擎已启动")
     }
 
-    /// 停止追踪并彻底释放全部系统观察者与缓存
+    /// 停止追踪并彻底释放全部系统观察者、异步任务与缓存
     public func stop() {
         guard isRunning else { return }
         isRunning = false
-        isDraggingMouse = false
-        dragCandidateWindowID = nil
-        dragTranslationState = nil
+        resetDragSessionState()
         lastDragGeometryChangeTime = 0
         armedMinimizeButton = nil
         lastPulseFullSyncTime = 0
@@ -219,6 +1259,8 @@ public final class WindowTracker {
         browserFallbackTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
+        cancelMinimizeRestoreWakeTask()
+        cancelAllRevivalVerificationTasks()
 
         if let monitor = dragEventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -242,10 +1284,11 @@ public final class WindowTracker {
         inspectedUnmatchedOnScreenWindowIDs.removeAll()
         lastBrowserTitleFingerprintByPID.removeAll()
         rememberedMainWindowIDByPID.removeAll()
-        rememberedWholeAppWindowMetaByID.removeAll()
+        rememberedProtectedWindowMetaByID.removeAll()
         cachedMinimizeButtonOffsetByWindowID.removeAll()
         verifiedWindowKindByID.removeAll()
         pendingMinimizingWindows.removeAll()
+        minimizeRestoreGate.reset()
         knownNonTargetPIDs.removeAll()
         latestSystemZOrderByWindowID.removeAll()
         latestFrontToBackWindowIDs.removeAll()
@@ -262,21 +1305,30 @@ public final class WindowTracker {
     public func reloadConfiguration() {
         guard isRunning else { return }
         ruleMatcher.invalidateAll()
+        cancelMinimizeRestoreWakeTask()
+        cancelAllRevivalVerificationTasks()
         inspectedUnmatchedOnScreenWindowIDs.removeAll()
         lastBrowserTitleFingerprintByPID.removeAll()
-        rememberedWholeAppWindowMetaByID.removeAll()
+        rememberedProtectedWindowMetaByID.removeAll()
         verifiedWindowKindByID.removeAll()
+        pendingMinimizingWindows.removeAll()
+        minimizeRestoreGate.reset()
         knownNonTargetPIDs.removeAll()
         reconcileTargetObservers()
         updateBrowserFallbackPolling()
         syncEngine.requestOneShotSync()
     }
 
+    /// 消费指定窗口刚从最小化还原落位后的柔滑淡入时长（秒；非最小化还原场景返回 0）
+    public func consumePendingRestoreFadeDuration(for windowID: CGWindowID) -> TimeInterval {
+        minimizeRestoreGate.consumeSoftFadeDuration(for: windowID)
+    }
+
     /// 供外部请求轻量几何校准（如拖动本应用偏好设置窗时，避免误触发跨进程全量重扫）
     public func requestFastGeometryRefresh() {
         guard isRunning else { return }
         if !syncEngine.isContinuousTrackingActive {
-            _ = performFastGeometrySync(isDragTrackingTick: false, leftButtonDown: false)
+            _ = performFastGeometrySync(dragActive: false)
         }
     }
 
@@ -342,7 +1394,6 @@ public final class WindowTracker {
         guard isRunning else { return }
         switch name {
         case NSWorkspace.didLaunchApplicationNotification:
-            // 仅当新启动的进程命中受保护规则时才挂载观察者并同步，忽略海量系统后台 XPC 助手进程启停
             if let bid = appBundleID {
                 guard configStore.activeTargetBundleIdentifiers.contains(bid) else {
                     if let pid = appPID {
@@ -373,36 +1424,27 @@ public final class WindowTracker {
 
         case NSWorkspace.didTerminateApplicationNotification:
             if let pid = appPID {
-                let wasTarget = (observersByPID[pid] != nil) || (targetAppsByPID[pid] != nil)
-                detachObserver(for: pid)
-                targetAppsByPID.removeValue(forKey: pid)
-                lastBrowserTitleFingerprintByPID.removeValue(forKey: pid)
-                rememberedMainWindowIDByPID.removeValue(forKey: pid)
-                let staleWindowIDs = Set(
-                    rememberedWholeAppWindowMetaByID
-                        .filter { $0.value.ownerPID == pid }
-                        .map(\.key)
-                )
-                for wid in staleWindowIDs {
-                    rememberedWholeAppWindowMetaByID.removeValue(forKey: wid)
-                    cachedMinimizeButtonOffsetByWindowID.removeValue(forKey: wid)
-                    inspectedUnmatchedOnScreenWindowIDs.remove(wid)
-                }
-                knownNonTargetPIDs.remove(pid)
-                OcclusionCalculator.invalidatePIDCache(for: pid)
-                if wasTarget {
-                    updateBrowserFallbackPolling()
-                    syncEngine.requestOneShotSync()
-                }
+                handleApplicationTerminated(pid: pid)
             }
 
         case NSWorkspace.didActivateApplicationNotification,
-             NSWorkspace.didHideApplicationNotification,
-             NSWorkspace.didUnhideApplicationNotification,
-             NSWorkspace.activeSpaceDidChangeNotification:
-            // 用 650ms 轻量按帧动态脉冲替代单一盲等，第一时间捕获还原/切空间窗口并消除白屏裸露
+             NSWorkspace.didUnhideApplicationNotification:
+            let now = CACurrentMediaTime()
+            if let pid = appPID {
+                clearPendingMinimizingWindows(forOwnerPID: pid, now: now)
+            }
+            let dragActive = isEffectiveLeftDragActive(now: now)
+            _ = performFastGeometrySync(dragActive: dragActive)
             syncEngine.requestOneShotSync()
-            syncEngine.triggerPulse(durationMs: 650)
+            syncEngine.triggerPulse(durationMs: 650, prioritizeFastFirstFrame: true)
+
+        case NSWorkspace.didHideApplicationNotification,
+             NSWorkspace.activeSpaceDidChangeNotification:
+            let now = CACurrentMediaTime()
+            let dragActive = isEffectiveLeftDragActive(now: now)
+            _ = performFastGeometrySync(dragActive: dragActive)
+            syncEngine.requestOneShotSync()
+            syncEngine.triggerPulse(durationMs: 650, prioritizeFastFirstFrame: true)
 
         case NSWorkspace.willSleepNotification,
              NSWorkspace.screensDidSleepNotification:
@@ -433,30 +1475,117 @@ public final class WindowTracker {
         }
     }
 
-    // MARK: - 拖拽活跃期零跨进程快轨、光标同步预测与最小化/程序坞预判
+    /// 进程退出时彻底清理观察者、窗口记忆、异步复核任务、门控条目，并回调协调器销毁对象池热备残留
+    private func handleApplicationTerminated(pid: pid_t) {
+        guard isRunning else { return }
+
+        let hadTrackedForPID = trackedWindows.contains { $0.ownerPID == pid }
+        let wasTarget = hadTrackedForPID
+            || (observersByPID[pid] != nil)
+            || (targetAppsByPID[pid] != nil)
+
+        detachObserver(for: pid)
+        targetAppsByPID.removeValue(forKey: pid)
+        lastBrowserTitleFingerprintByPID.removeValue(forKey: pid)
+        rememberedMainWindowIDByPID.removeValue(forKey: pid)
+        revivalWholeAppReconcileTasksByPID.removeValue(forKey: pid)?.cancel()
+
+        var staleWindowIDs = Set(
+            rememberedProtectedWindowMetaByID
+                .filter { $0.value.ownerPID == pid }
+                .map(\.key)
+        )
+        for win in trackedWindows where win.ownerPID == pid {
+            staleWindowIDs.insert(win.windowID)
+        }
+        for (wid, entry) in pendingMinimizingWindows where entry.ownerPID == pid {
+            staleWindowIDs.insert(wid)
+        }
+        for (wid, entry) in minimizeRestoreGate.entriesByWindowID where entry.ownerPID == pid {
+            staleWindowIDs.insert(wid)
+        }
+
+        for wid in staleWindowIDs {
+            rememberedProtectedWindowMetaByID.removeValue(forKey: wid)
+            cachedMinimizeButtonOffsetByWindowID.removeValue(forKey: wid)
+            inspectedUnmatchedOnScreenWindowIDs.remove(wid)
+            pendingMinimizingWindows.removeValue(forKey: wid)
+            minimizeRestoreGate.removeWindow(wid)
+            verifiedWindowKindByID.removeValue(forKey: wid)
+            activePredictedFramesByWindowID.removeValue(forKey: wid)
+            ruleMatcher.invalidateWindow(wid)
+            revivalBrowserVerifyTasksByWindowID.removeValue(forKey: wid)?.cancel()
+            if dragTranslationPredictor.matchesTarget(wid) {
+                dragTranslationPredictor.reset()
+            }
+        }
+
+        minimizeRestoreGate.removeProcess(pid)
+        if minimizeRestoreGate.isEmpty {
+            cancelMinimizeRestoreWakeTask()
+        }
+        if let armed = armedMinimizeButton, staleWindowIDs.contains(armed.windowID) {
+            armedMinimizeButton = nil
+        }
+
+        knownNonTargetPIDs.remove(pid)
+        OcclusionCalculator.invalidatePIDCache(for: pid)
+
+        if hadTrackedForPID {
+            trackedWindows = trackedWindows.filter { $0.ownerPID != pid }
+            if trackedWindows.isEmpty {
+                resetDragSessionState()
+                syncEngine.setContinuousTracking(false, immediately: true)
+            }
+        }
+
+        if wasTarget || !staleWindowIDs.isEmpty {
+            onTargetProcessTerminated?(pid)
+            guard isRunning else { return }
+            if hadTrackedForPID {
+                publishSnapshots(trackedWindows, forceNotify: true)
+            }
+            updateBrowserFallbackPolling()
+            syncEngine.requestOneShotSync()
+        }
+    }
+
+    // MARK: - 拖拽活跃期零跨进程快轨、光标抓点前瞻预测与最小化/程序坞预判
 
     private func installDragMonitor() {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp]
         if dragEventMonitor == nil {
             dragEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
                 let eventType = event.type
-                // 全局鼠标事件无所属窗口，event.locationInWindow 即为按下/松手那一微秒固化的精确 AppKit 全局坐标，
-                // 彻底避免异步切回主线程后再读 NSEvent.mouseLocation 时光标已被快速甩离按钮导致漏判
-                let eventLocation = event.locationInWindow
+                // 全局鼠标事件由 AppKit 直接在主线程投递；同步直达主隔离消除 Task 二次排队延迟
+                let eventLocation = (eventType == .leftMouseDragged)
+                    ? NSEvent.mouseLocation
+                    : event.locationInWindow
                 let isCommandDown = event.modifierFlags.contains(.command)
-                Task { @MainActor [weak self] in
-                    self?.handleGlobalDragEvent(
-                        eventType,
-                        location: eventLocation,
-                        isCommandDown: isCommandDown
-                    )
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleGlobalDragEvent(
+                            eventType,
+                            location: eventLocation,
+                            isCommandDown: isCommandDown
+                        )
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleGlobalDragEvent(
+                            eventType,
+                            location: eventLocation,
+                            isCommandDown: isCommandDown
+                        )
+                    }
                 }
             }
         }
         if localDragEventMonitor == nil {
             localDragEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
-                let eventLocation = event.window?.convertPoint(toScreen: event.locationInWindow)
-                    ?? NSEvent.mouseLocation
+                let eventLocation = (event.type == .leftMouseDragged)
+                    ? NSEvent.mouseLocation
+                    : (event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation)
                 self?.handleGlobalDragEvent(
                     event.type,
                     location: eventLocation,
@@ -478,32 +1607,45 @@ public final class WindowTracker {
         switch type {
         case .leftMouseDown:
             guard hasActiveRules else { return }
+            let now = CACurrentMediaTime()
+            hardwareMouseUpConsumedAt = 0
+            lastLeftMouseEventLocation = location
+            lastLeftMouseEventAt = now
+            previousMouseLocationForClaim = location
+            sawHardwareLeftButtonDuringDrag = (NSEvent.pressedMouseButtons & 1) != 0
+
             // 检测是否按下某受保护窗口左上角最小化按钮，准备松手零延迟收起遮罩
             armedMinimizeButton = probeMinimizeButtonIfHit(at: location)
-            dragTranslationState = nil
+            dragTranslationPredictor.reset()
+            activePredictedFramesByWindowID.removeAll()
+            lastVerifiedFastSyncAt = 0
 
             if !trackedWindows.isEmpty {
-                // 记录光标按下的最靠前可见受保护窗口，供平移直通快道做硬件光标同步补偿
                 let hitWindow = trackedWindows
                     .filter { $0.containsVisiblePoint(location) }
                     .min(by: { $0.zOrderIndex < $1.zOrderIndex })
-                dragCandidateWindowID = hitWindow?.windowID
+
+                if armedMinimizeButton == nil {
+                    dragTranslationPredictor.beginPress(
+                        hitWindowID: hitWindow?.windowID,
+                        windowOrigin: hitWindow?.appKitFrame.origin,
+                        mouseLocation: location,
+                        now: now
+                    )
+                }
 
                 // 动态物理真夹层双向 0ms 预切换（忽略按住 Command 后台拖窗及即将点击最小化按钮）
                 if !isCommandDown && armedMinimizeButton == nil {
                     if let hitWindow {
-                        // 点中失焦或正被上层压盖的受保护窗可见区域：抢在系统提拔前 0ms 预抬升，杜绝唤醒首帧闪白
                         if !hitWindow.isAppActive || hitWindow.occlusions.contains(where: \.needsMaskCutout) {
                             onWillFocusWindowByClick?(hitWindow.windowID, hitWindow.layer)
                         }
                     } else if trackedWindows.contains(where: \.isAppActive) {
-                        // 点在所有受保护窗之外（准备切去企业微信/IDE等其他应用）：0ms 预先将原前台遮罩沉入物理夹层
                         onWillFocusOtherAppByClick?()
                     }
                 }
 
-                lastDragGeometryChangeTime = CACurrentMediaTime()
-                // 仅当屏幕确有可见受保护窗口时开启高速跟手快轨；持续无窗口位移时自动降频为低功耗守望探针
+                lastDragGeometryChangeTime = now
                 if !isDraggingMouse {
                     isDraggingMouse = true
                     syncEngine.setContinuousTracking(true)
@@ -511,9 +1653,8 @@ public final class WindowTracker {
                     syncEngine.setDragLowPowerProbe(false)
                 }
             } else {
-                dragCandidateWindowID = nil
                 if isLocationInDockZone(location) {
-                    syncEngine.triggerPulse(durationMs: 900)
+                    syncEngine.triggerPulse(durationMs: 900, prioritizeFastFirstFrame: true)
                 } else {
                     syncEngine.requestOneShotSync()
                 }
@@ -521,42 +1662,94 @@ public final class WindowTracker {
 
         case .leftMouseDragged:
             guard hasActiveRules, !trackedWindows.isEmpty else { return }
+            let now = CACurrentMediaTime()
+            if (NSEvent.pressedMouseButtons & 1) != 0 {
+                sawHardwareLeftButtonDuringDrag = true
+            } else if hardwareMouseUpConsumedAt > 0
+                && (now - hardwareMouseUpConsumedAt) < Self.hardwareMouseUpGraceSeconds {
+                // 丢弃松手瞬间迟到主线程队列的尾部拖拽事件，防止重新开启连续追踪
+                return
+            }
+
+            if let prev = lastLeftMouseEventLocation, (now - lastLeftMouseEventAt) <= 1.2 {
+                previousMouseLocationForClaim = prev
+            } else {
+                previousMouseLocationForClaim = location
+            }
+            lastLeftMouseEventLocation = location
+            lastLeftMouseEventAt = now
+            lastLeftMouseDraggedEventAt = now
+
             if !isDraggingMouse {
                 isDraggingMouse = true
-                lastDragGeometryChangeTime = CACurrentMediaTime()
+                lastDragGeometryChangeTime = now
                 syncEngine.setContinuousTracking(true)
             }
 
-        case .leftMouseUp:
-            // 1. 若松手确认点中最小化按钮（采用松手瞬间固化坐标并贴合系统交通灯边缘容差），0ms 立即预隐藏该窗口遮罩
-            if let armed = armedMinimizeButton {
-                armedMinimizeButton = nil
-                if armed.buttonAppKitFrame.insetBy(dx: -8, dy: -8).contains(location) {
-                    markWindowPendingMinimize(armed.windowID, graceSeconds: 0.72)
-                    syncEngine.triggerPulse(durationMs: 750)
+            // 确认纯平移且未缩放时，事件到达瞬间 0 等待直推遮罩坐标并立即冲刷，不阻塞在全系统窗口扫描上
+            if configStore.globalSettings.isGlobalEnabled,
+               dragTranslationPredictor.canUseImmediateMousePush,
+               let targetID = dragTranslationPredictor.targetWindowID,
+               let trackedWin = trackedWindows.first(where: { $0.windowID == targetID }),
+               let fastSync = onFastOriginSync {
+                let referenceFrame = activePredictedFramesByWindowID[targetID] ?? trackedWin.appKitFrame
+                let outputLeadSeconds = resolveOutputLeadSeconds(for: referenceFrame)
+                if let pushed = dragTranslationPredictor.predictImmediateDragFrame(
+                    windowSize: trackedWin.appKitFrame.size,
+                    currentMouse: location,
+                    outputLeadSeconds: outputLeadSeconds,
+                    now: now
+                ) {
+                    activePredictedFramesByWindowID[pushed.windowID] = pushed.frame
+                    lastDragGeometryChangeTime = now
+                    syncEngine.setDragLowPowerProbe(false)
+                    fastSync([pushed.windowID: pushed.frame])
                 }
             }
 
-            // 2. 若点击落在程序坞边缘区域（还原或冷启动受保护应用），解除旧的最小化预隐藏宽限并启动 950ms 动态脉冲首帧盖罩
-            if hasActiveRules && isLocationInDockZone(location) {
-                pendingMinimizingWindows.removeAll()
-                syncEngine.triggerPulse(durationMs: 950)
+        case .leftMouseUp:
+            let now = CACurrentMediaTime()
+            if (NSEvent.pressedMouseButtons & 1) == 0 {
+                hardwareMouseUpConsumedAt = now
             }
 
-            let hadPredictedOffset = dragTranslationState != nil
-            dragCandidateWindowID = nil
-            dragTranslationState = nil
+            // 1. 若松手确认点中最小化按钮，0ms 立即预隐藏该窗口遮罩并登记最小化门控
+            if let armed = armedMinimizeButton {
+                armedMinimizeButton = nil
+                if armed.buttonAppKitFrame.insetBy(dx: -8, dy: -8).contains(location) {
+                    markWindowPendingMinimize(
+                        armed.windowID,
+                        graceSeconds: 0.72,
+                        confirmedMinimized: false
+                    )
+                    syncEngine.triggerPulse(durationMs: 750, prioritizeFastFirstFrame: true)
+                }
+            }
 
-            if isDraggingMouse {
-                isDraggingMouse = false
+            // 2. 若点击落在程序坞区域（还原或冷启动受保护应用），仅对已真实离屏的窗口解除预隐藏宽限并启动 950ms 动态脉冲
+            if hasActiveRules && isLocationInDockZone(location) {
+                clearPendingMinimizingWindowsForDockClick()
+                syncEngine.triggerPulse(durationMs: 950, prioritizeFastFirstFrame: true)
+            }
+
+            let hadPredictedOffset = !activePredictedFramesByWindowID.isEmpty
+                || dragTranslationPredictor.hasActivePrediction
+            let wasDragging = isDraggingMouse
+            let wasActivelyDraggingProtected = isLeftMouseDragging
+
+            resetDragSessionState()
+
+            if wasDragging {
                 syncEngine.setContinuousTracking(false)
                 if hadPredictedOffset {
                     // 松手瞬间立刻归位至 100% 精确的系统真实坐标，杜绝任何微像素残留偏移
                     _ = performFastGeometrySync(
-                        isDragTrackingTick: false,
-                        leftButtonDown: false,
+                        dragActive: false,
                         forceSyncAllOrigins: true
                     )
+                }
+                if wasActivelyDraggingProtected {
+                    onDragSessionEnded?()
                 }
             } else if hasActiveRules {
                 syncEngine.requestOneShotSync()
@@ -594,36 +1787,43 @@ public final class WindowTracker {
             return nil
         }
 
-        // 2. 首次探测时通过“按钮 CG 坐标 - 窗口 AX 坐标”求相对偏移，完美抵消整体坐标滞后
+        // 2. 首次探测时通过“按钮 CG 坐标 - 窗口 AX 坐标”求相对偏移，并核对按钮是否处于启用状态
         let axApp = AXUIElementCreateApplication(target.ownerPID)
         let axWindows = fetchAXWindows(for: axApp)
         for axWin in axWindows {
             guard let wid = fastResolveAXWindowID(axWin), wid == target.windowID else { continue }
-            if let minBtn = fetchSingleAXElement(from: axWin, attribute: kAXMinimizeButtonAttribute as CFString),
-               let btnCGFrame = readAXWindowFrame(from: minBtn),
-               btnCGFrame.width >= 6, btnCGFrame.height >= 6 {
-                let referenceOrigin = readAXWindowFrame(from: axWin)?.origin ?? target.cgFrame.origin
-                let dx = btnCGFrame.midX - referenceOrigin.x
-                let dyDown = btnCGFrame.midY - referenceOrigin.y
-                if dx >= 16, dx <= 72, dyDown >= 4, dyDown <= 34 {
-                    cachedMinimizeButtonOffsetByWindowID[wid] = CGSize(width: dx, height: dyDown)
-                    let center = CGPoint(
-                        x: target.appKitFrame.minX + dx,
-                        y: target.appKitFrame.maxY - dyDown
-                    )
-                    let w = max(14, btnCGFrame.width)
-                    let h = max(14, btnCGFrame.height)
-                    let rect = CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
-                    if rect.insetBy(dx: -4, dy: -4).contains(mouseAppKit) {
-                        return ArmedMinimizeButton(windowID: wid, buttonAppKitFrame: rect)
-                    }
+            if let minBtn = fetchSingleAXElement(from: axWin, attribute: kAXMinimizeButtonAttribute as CFString) {
+                if readBoolAttribute(from: minBtn, attribute: kAXEnabledAttribute as CFString) == false {
                     return nil
+                }
+                if let btnCGFrame = readAXWindowFrame(from: minBtn),
+                   btnCGFrame.width >= 6, btnCGFrame.height >= 6 {
+                    let referenceOrigin = readAXWindowFrame(from: axWin)?.origin ?? target.cgFrame.origin
+                    let dx = btnCGFrame.midX - referenceOrigin.x
+                    let dyDown = btnCGFrame.midY - referenceOrigin.y
+                    if dx >= 16, dx <= 72, dyDown >= 4, dyDown <= 34 {
+                        cachedMinimizeButtonOffsetByWindowID[wid] = CGSize(width: dx, height: dyDown)
+                        let center = CGPoint(
+                            x: target.appKitFrame.minX + dx,
+                            y: target.appKitFrame.maxY - dyDown
+                        )
+                        let w = max(14, btnCGFrame.width)
+                        let h = max(14, btnCGFrame.height)
+                        let rect = CGRect(x: center.x - w / 2, y: center.y - h / 2, width: w, height: h)
+                        if rect.insetBy(dx: -4, dy: -4).contains(mouseAppKit) {
+                            return ArmedMinimizeButton(windowID: wid, buttonAppKitFrame: rect)
+                        }
+                        return nil
+                    }
                 }
             }
             break
         }
 
-        // 3. 标准业务窗交通灯热区兜底（macOS 标准黄灯中心约位于左上角 +34pt, 距顶 14pt）
+        // 3. 标准业务窗交通灯热区兜底（仅对已知标准窗生效，防止把无最小化按钮的弹窗误拦）
+        if let verified = verifiedWindowKindByID[target.windowID], !verified.isStandardWindow {
+            return nil
+        }
         let fallbackRect = CGRect(
             x: target.appKitFrame.minX + 26,
             y: target.appKitFrame.maxY - 22,
@@ -636,32 +1836,254 @@ public final class WindowTracker {
         return nil
     }
 
+    /// 结合物理屏 visibleFrame 差值与系统程序坞方位偏好精准判定点击是否落在程序坞区域
     private func isLocationInDockZone(_ point: CGPoint) -> Bool {
-        let edgeMargin: CGFloat = 96
+        // 1. 常驻程序坞：直接比对 screen.frame 与 screen.visibleFrame 的边缘占用条带
+        for screen in NSScreen.screens {
+            let f = screen.frame
+            let vf = screen.visibleFrame
+            let bottomBand = vf.minY - f.minY
+            let leftBand = vf.minX - f.minX
+            let rightBand = f.maxX - vf.maxX
+            let hasVisibleDock = bottomBand >= 12 || leftBand >= 12 || rightBand >= 12
+            guard hasVisibleDock, f.contains(point) else { continue }
+            if bottomBand >= 12 && point.y <= vf.minY + 12 {
+                return true
+            }
+            if leftBand >= 12 && point.x <= vf.minX + 12 {
+                return true
+            }
+            if rightBand >= 12 && point.x >= vf.maxX - 12 {
+                return true
+            }
+        }
+
+        // 2. 自动隐藏程序坞：按系统 com.apple.dock 的 orientation 方位偏好判定边缘热区
+        let orientation = UserDefaults(suiteName: "com.apple.dock")?.string(forKey: "orientation")
         for screen in NSScreen.screens {
             let f = screen.frame
             guard f.contains(point) else { continue }
-            if point.y - f.minY <= edgeMargin
-                || point.x - f.minX <= edgeMargin
-                || f.maxX - point.x <= edgeMargin {
-                return true
+            switch orientation {
+            case "left":
+                return (point.x - f.minX) <= 64
+            case "right":
+                return (f.maxX - point.x) <= 64
+            case "bottom":
+                return (point.y - f.minY) <= 72
+            default:
+                return (point.y - f.minY) <= 72
+                    || (point.x - f.minX) <= 56
+                    || (f.maxX - point.x) <= 56
             }
         }
         return false
     }
 
-    private func markWindowPendingMinimize(_ windowID: CGWindowID, graceSeconds: CFTimeInterval) {
-        pendingMinimizingWindows[windowID] = CACurrentMediaTime() + graceSeconds
-        if trackedWindows.contains(where: { $0.windowID == windowID }) {
+    private func markWindowPendingMinimize(
+        _ windowID: CGWindowID,
+        graceSeconds: CFTimeInterval,
+        ownerPID: pid_t = 0,
+        fallbackSize: CGSize? = nil,
+        confirmedMinimized: Bool = false
+    ) {
+        let now = CACurrentMediaTime()
+        let existingTracked = trackedWindows.first { $0.windowID == windowID }
+        let rememberedMeta = rememberedProtectedWindowMetaByID[windowID]
+        let resolvedPID: pid_t = {
+            if ownerPID > 0 { return ownerPID }
+            if let existingTracked { return existingTracked.ownerPID }
+            if let rememberedMeta { return rememberedMeta.ownerPID }
+            return 0
+        }()
+        let resolvedSize: CGSize = {
+            if let existingTracked,
+               existingTracked.cgFrame.width >= Self.minimumWindowDimension,
+               existingTracked.cgFrame.height >= Self.minimumWindowDimension {
+                return existingTracked.cgFrame.size
+            }
+            if let rememberedMeta,
+               rememberedMeta.lastKnownNormalSize.width >= Self.minimumWindowDimension,
+               rememberedMeta.lastKnownNormalSize.height >= Self.minimumWindowDimension {
+                return rememberedMeta.lastKnownNormalSize
+            }
+            if let fallbackSize,
+               fallbackSize.width >= Self.minimumWindowDimension,
+               fallbackSize.height >= Self.minimumWindowDimension {
+                return fallbackSize
+            }
+            return .zero
+        }()
+
+        pendingMinimizingWindows[windowID] = PendingMinimizeEntry(
+            startedAt: now,
+            deadline: now + graceSeconds,
+            ownerPID: resolvedPID
+        )
+        minimizeRestoreGate.recordMinimized(
+            windowID: windowID,
+            ownerPID: resolvedPID,
+            preMinimizeSize: resolvedSize,
+            confirmedMinimized: confirmedMinimized,
+            now: now
+        )
+        AppLogger.tracker.info(
+            "登记最小化离屏与还原门控: windowID=\(windowID, privacy: .public), pid=\(resolvedPID, privacy: .public), preSize=\(Int(resolvedSize.width), privacy: .public)x\(Int(resolvedSize.height), privacy: .public), confirmed=\(confirmedMinimized, privacy: .public)"
+        )
+
+        if existingTracked != nil {
             let filtered = trackedWindows.filter { $0.windowID != windowID }
             publishSnapshots(filtered)
         }
+    }
+
+    /// 维持最小化还原门控期间的合帧脉冲与精确定时唤醒，确保落位瞬间立刻放行并触发 90ms 柔滑淡入
+    private func maintainMinimizeRestoreKeepAlive(
+        hasSuppressed: Bool,
+        minRemainingSeconds: CFTimeInterval,
+        now: CFTimeInterval
+    ) {
+        guard hasSuppressed else {
+            if minimizeRestoreGate.isEmpty {
+                cancelMinimizeRestoreWakeTask()
+            }
+            return
+        }
+
+        let remaining = max(0.016, minRemainingSeconds)
+        if syncEngine.remainingPulseSeconds < remaining + 0.08 {
+            let pulseMs = max(380, Int(ceil((remaining + 0.12) * 1000.0)))
+            syncEngine.triggerPulse(durationMs: pulseMs, prioritizeFastFirstFrame: true)
+        }
+
+        let targetWakeTime = now + remaining + 0.012
+        if minimizeRestoreWakeTask == nil || abs(targetWakeTime - minimizeRestoreWakeTargetTime) > 0.015 {
+            minimizeRestoreWakeTask?.cancel()
+            minimizeRestoreWakeTargetTime = targetWakeTime
+            let delayMs = max(20, Int(ceil((remaining + 0.012) * 1000.0)))
+            minimizeRestoreWakeTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+                guard let self, self.isRunning else { return }
+                self.minimizeRestoreWakeTask = nil
+                self.minimizeRestoreWakeTargetTime = 0
+                let wakeNow = CACurrentMediaTime()
+                let dragActive = self.isEffectiveLeftDragActive(now: wakeNow)
+                _ = self.performFastGeometrySync(dragActive: dragActive)
+                self.syncEngine.requestOneShotSync()
+            }
+        }
+    }
+
+    private func cancelMinimizeRestoreWakeTask() {
+        minimizeRestoreWakeTask?.cancel()
+        minimizeRestoreWakeTask = nil
+        minimizeRestoreWakeTargetTime = 0
+    }
+
+    private func cancelAllRevivalVerificationTasks() {
+        for task in revivalBrowserVerifyTasksByWindowID.values {
+            task.cancel()
+        }
+        revivalBrowserVerifyTasksByWindowID.removeAll()
+        for task in revivalWholeAppReconcileTasksByPID.values {
+            task.cancel()
+        }
+        revivalWholeAppReconcileTasksByPID.removeAll()
+    }
+
+    /// 进程重新激活或取消隐藏时，为已确认离屏或超出初始保护期的待最小化窗口放行还原检测
+    private func clearPendingMinimizingWindows(forOwnerPID pid: pid_t, now: CFTimeInterval) {
+        guard !pendingMinimizingWindows.isEmpty else { return }
+        var candidateIDs = Set<CGWindowID>()
+        for (wid, entry) in pendingMinimizingWindows where entry.ownerPID == pid {
+            candidateIDs.insert(wid)
+        }
+        for (wid, meta) in rememberedProtectedWindowMetaByID where meta.ownerPID == pid {
+            candidateIDs.insert(wid)
+        }
+        for win in trackedWindows where win.ownerPID == pid {
+            candidateIDs.insert(win.windowID)
+        }
+
+        for wid in candidateIDs {
+            guard let entry = pendingMinimizingWindows[wid] else { continue }
+            let observedOffScreen = minimizeRestoreGate.hasObservedOffScreen(wid)
+            let pastInitialProtection = (now - entry.startedAt) >= Self.pendingMinimizeInitialProtectionSeconds
+            if observedOffScreen || pastInitialProtection {
+                pendingMinimizingWindows.removeValue(forKey: wid)
+                minimizeRestoreGate.markReadyForRestore(windowID: wid)
+            }
+        }
+    }
+
+    /// 点击程序坞图标时，仅对已确认真正离屏的最小化窗口立刻放行还原检测（尚未离屏的缩小动画不受干扰）
+    private func clearPendingMinimizingWindowsForDockClick() {
+        guard !pendingMinimizingWindows.isEmpty else { return }
+        for wid in Array(pendingMinimizingWindows.keys) {
+            if minimizeRestoreGate.hasObservedOffScreen(wid) {
+                pendingMinimizingWindows.removeValue(forKey: wid)
+                minimizeRestoreGate.markReadyForRestore(windowID: wid)
+            }
+        }
+    }
+
+    /// 综合物理左键按下态与触控板三指拖移等合成左键拖拽保活窗，判定当前左键拖拽是否仍活跃
+    private func isEffectiveLeftDragActive(now: CFTimeInterval) -> Bool {
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            return true
+        }
+        if !sawHardwareLeftButtonDuringDrag
+            && lastLeftMouseDraggedEventAt > 0
+            && (now - lastLeftMouseDraggedEventAt) <= Self.syntheticDragKeepAliveSeconds {
+            return true
+        }
+        return false
+    }
+
+    private func resetDragSessionState() {
+        isDraggingMouse = false
+        sawHardwareLeftButtonDuringDrag = false
+        lastLeftMouseDraggedEventAt = 0
+        lastLeftMouseEventLocation = nil
+        lastLeftMouseEventAt = 0
+        previousMouseLocationForClaim = nil
+        lastVerifiedFastSyncAt = 0
+        dragTranslationPredictor.reset()
+        activePredictedFramesByWindowID.removeAll()
     }
 
     private func fastResolveAXWindowID(_ axWindow: AXUIElement) -> CGWindowID? {
         guard let fn = Self.axGetWindowSymbol else { return nil }
         var wid: CGWindowID = 0
         return (fn(axWindow, &wid) == .success && wid != 0) ? wid : nil
+    }
+
+    /// 解析 AX 通知对应窗口编号（优先 _AXUIElementGetWindow，不可用时按同进程在屏窗口几何兜底）
+    private func resolveNotificationWindowID(
+        for axWindow: AXUIElement,
+        pid: pid_t,
+        axFrame: CGRect?
+    ) -> CGWindowID? {
+        if let wid = fastResolveAXWindowID(axWindow) {
+            return wid
+        }
+        guard let axFrame else { return nil }
+        var bestID: CGWindowID?
+        var bestScore = CGFloat.greatestFiniteMagnitude
+        for win in trackedWindows where win.ownerPID == pid {
+            let score = abs(win.cgFrame.origin.x - axFrame.origin.x)
+                + abs(win.cgFrame.origin.y - axFrame.origin.y)
+                + abs(win.cgFrame.width - axFrame.width)
+                + abs(win.cgFrame.height - axFrame.height)
+            if score < bestScore && score <= 48 {
+                bestScore = score
+                bestID = win.windowID
+            }
+        }
+        return bestID
     }
 
     // MARK: - 后台浏览器标签页标题防漏兜底（1.5s 极轻标题指纹比对，无变化零唤醒）
@@ -734,7 +2156,6 @@ public final class WindowTracker {
                     anyBrowserChanged = true
                 }
             } else {
-                // 首次建立基线不重复触发全量快照（启动时已由主同步完成）
                 lastBrowserTitleFingerprintByPID[info.pid] = titles
             }
         }
@@ -771,14 +2192,18 @@ public final class WindowTracker {
         let desiredPIDs = Set(nextTargetApps.keys)
         let existingPIDs = Set(observersByPID.keys)
 
-        // 卸载不再需要追踪或已退出的进程观察者
         for obsoletePID in existingPIDs.subtracting(desiredPIDs) {
             detachObserver(for: obsoletePID)
             rememberedMainWindowIDByPID.removeValue(forKey: obsoletePID)
             lastBrowserTitleFingerprintByPID.removeValue(forKey: obsoletePID)
+            revivalWholeAppReconcileTasksByPID.removeValue(forKey: obsoletePID)?.cancel()
+            pendingMinimizingWindows = pendingMinimizingWindows.filter { $0.value.ownerPID != obsoletePID }
+            minimizeRestoreGate.removeProcess(obsoletePID)
+        }
+        if minimizeRestoreGate.isEmpty {
+            cancelMinimizeRestoreWakeTask()
         }
 
-        // 为新出现的目标进程挂载观察者
         for app in runningTargets where !existingPIDs.contains(app.processIdentifier) {
             attachObserver(for: app)
         }
@@ -821,7 +2246,6 @@ public final class WindowTracker {
         }
 
         let source = AXObserverGetRunLoopSource(observer)
-        // 使用 .commonModes 确保滚动或拖拽追踪期间依然准时投递通知
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
 
         observersByPID[pid] = observer
@@ -837,7 +2261,6 @@ public final class WindowTracker {
         let currentSet = Set(windows)
         let refcon = Unmanaged.passUnretained(self).toOpaque()
 
-        // 仅向新增窗口补挂窗口级通知（尤其是 kAXTitleChangedNotification 与移动缩放）
         let windowNotifications: [String] = [
             kAXMovedNotification,
             kAXResizedNotification,
@@ -854,7 +2277,6 @@ public final class WindowTracker {
             trackedSet.insert(win)
         }
 
-        // 清理已销毁的窗口元素引用
         trackedSet = trackedSet.intersection(currentSet)
         observedWindowsByPID[pid] = trackedSet
     }
@@ -877,7 +2299,18 @@ public final class WindowTracker {
         guard isRunning else { return }
         switch name {
         case kAXWindowCreatedNotification, kAXUIElementDestroyedNotification:
-            // 仅刷新发出通知的对应进程窗口级监听，避免浏览器高频弹窗时拖累其他受保护进程
+            if name == kAXUIElementDestroyedNotification,
+               let destroyedWID = fastResolveAXWindowID(element) {
+                rememberedProtectedWindowMetaByID.removeValue(forKey: destroyedWID)
+                cachedMinimizeButtonOffsetByWindowID.removeValue(forKey: destroyedWID)
+                pendingMinimizingWindows.removeValue(forKey: destroyedWID)
+                minimizeRestoreGate.removeWindow(destroyedWID)
+                if minimizeRestoreGate.isEmpty {
+                    cancelMinimizeRestoreWakeTask()
+                }
+                revivalBrowserVerifyTasksByWindowID.removeValue(forKey: destroyedWID)?.cancel()
+            }
+
             var notifPID: pid_t = 0
             if AXUIElementGetPid(element, &notifPID) == .success,
                let observer = observersByPID[notifPID] {
@@ -892,29 +2325,52 @@ public final class WindowTracker {
                 }
             }
             syncEngine.requestOneShotSync()
-            syncEngine.triggerPulse(durationMs: 450)
+            syncEngine.triggerPulse(durationMs: 450, prioritizeFastFirstFrame: true)
 
         case kAXWindowMiniaturizedNotification:
-            // 最小化通知到达即刻移除对应窗口遮罩，杜绝空黑框滞留
-            if let wid = fastResolveAXWindowID(element) {
-                markWindowPendingMinimize(wid, graceSeconds: 0.72)
+            var notifPID: pid_t = 0
+            let pid = (AXUIElementGetPid(element, &notifPID) == .success) ? notifPID : 0
+            let axFrame = readAXWindowFrame(from: element)
+            if let wid = resolveNotificationWindowID(for: element, pid: pid, axFrame: axFrame) {
+                markWindowPendingMinimize(
+                    wid,
+                    graceSeconds: 0.72,
+                    ownerPID: pid,
+                    fallbackSize: axFrame?.size,
+                    confirmedMinimized: true
+                )
             }
-            syncEngine.triggerPulse(durationMs: 600)
+            syncEngine.triggerPulse(durationMs: 600, prioritizeFastFirstFrame: true)
 
         case kAXWindowDeminiaturizedNotification:
-            // 还原通知到达立即解除预隐藏、立刻同步并持续短脉冲补捕
+            var notifPID: pid_t = 0
+            let pid = (AXUIElementGetPid(element, &notifPID) == .success) ? notifPID : 0
             if let wid = fastResolveAXWindowID(element) {
                 pendingMinimizingWindows.removeValue(forKey: wid)
+                minimizeRestoreGate.markReadyForRestore(windowID: wid)
+            } else if pid > 0 {
+                for wid in Array(pendingMinimizingWindows.keys) {
+                    if pendingMinimizingWindows[wid]?.ownerPID == pid {
+                        pendingMinimizingWindows.removeValue(forKey: wid)
+                        minimizeRestoreGate.markReadyForRestore(windowID: wid)
+                    }
+                }
+                for (wid, entry) in minimizeRestoreGate.entriesByWindowID where entry.ownerPID == pid {
+                    minimizeRestoreGate.markReadyForRestore(windowID: wid)
+                }
             }
-            performSyncSnapshot()
-            syncEngine.triggerPulse(durationMs: 650)
+            let now = CACurrentMediaTime()
+            let dragActive = isEffectiveLeftDragActive(now: now)
+            _ = performFastGeometrySync(dragActive: dragActive)
+            syncEngine.triggerPulse(durationMs: 650, prioritizeFastFirstFrame: true)
 
         case kAXMovedNotification, kAXResizedNotification:
-            // 仅当窗口真实坐标或遮挡确实变动时才续期高频脉冲，防止 Qt/Chromium 内部布局微调无意义空刷高帧率
+            let now = CACurrentMediaTime()
             if !isDraggingMouse {
-                let fastResult = performFastGeometrySync(isDragTrackingTick: false, leftButtonDown: false)
+                let dragActive = isEffectiveLeftDragActive(now: now)
+                let fastResult = performFastGeometrySync(dragActive: dragActive)
                 if fastResult.anyGeometryChanged {
-                    syncEngine.triggerPulse(durationMs: 360)
+                    syncEngine.triggerPulse(durationMs: 360, prioritizeFastFirstFrame: true)
                 }
             }
 
@@ -927,51 +2383,68 @@ public final class WindowTracker {
 
     private func handleFrameTick(mode: DisplaySyncEngine.TickMode, requestedFullSync: Bool) {
         guard isRunning else { return }
-        let leftButtonDown = (NSEvent.pressedMouseButtons & 1) != 0
+        let now = CACurrentMediaTime()
+        let dragActive = isEffectiveLeftDragActive(now: now)
 
         switch mode {
         case .dragTracking:
             var forceResetPredictedOrigins = false
-            if isDraggingMouse && !leftButtonDown {
-                // 防御 WindowServer 吞掉 .leftMouseUp：硬件左键一旦松开立即退出拖拽保活并清零预测补偿
-                forceResetPredictedOrigins = (dragTranslationState?.lastPredictedOffset ?? .zero) != .zero
-                isDraggingMouse = false
-                dragCandidateWindowID = nil
-                dragTranslationState = nil
+            var endedDragInTick = false
+            if isDraggingMouse && !dragActive {
+                // 防御 WindowServer 吞掉 .leftMouseUp：硬件左键松开且无合成拖拽时立即退出保活并归正预测坐标
+                forceResetPredictedOrigins = !activePredictedFramesByWindowID.isEmpty
+                    || dragTranslationPredictor.hasActivePrediction
+                endedDragInTick = isLeftMouseDragging
+                resetDragSessionState()
                 syncEngine.setContinuousTracking(false)
             }
+
+            // 平稳纯平移期由 .leftMouseDragged 同步 0 等待直推遮罩；此处将耗时的全系统窗口表校验降频至 50ms，
+            // 仅负责撞墙、缩放、跨屏与遮挡兜底校准，避免周期扫窗挤占主线程导致单帧跳步
+            let inSteadyImmediateDrag = dragActive
+                && !forceResetPredictedOrigins
+                && !requestedFullSync
+                && dragTranslationPredictor.canUseImmediateMousePush
+                && !dragTranslationPredictor.isWallActiveOnAnyAxis
+                && (now - lastLeftMouseDraggedEventAt) <= 0.040
+            if inSteadyImmediateDrag && (now - lastVerifiedFastSyncAt) < Self.steadyDragVerifyIntervalSeconds {
+                return
+            }
+
             let fastResult = performFastGeometrySync(
-                isDragTrackingTick: true,
-                leftButtonDown: leftButtonDown,
+                dragActive: dragActive,
                 forceSyncAllOrigins: forceResetPredictedOrigins
             )
-            let now = CACurrentMediaTime()
+            if endedDragInTick {
+                onDragSessionEnded?()
+            }
+
+            let tickEndNow = CACurrentMediaTime()
             if fastResult.anyGeometryChanged {
-                lastDragGeometryChangeTime = now
+                lastDragGeometryChangeTime = tickEndNow
                 syncEngine.setDragLowPowerProbe(false)
-            } else if leftButtonDown && (now - lastDragGeometryChangeTime) > 0.32 {
+            } else if dragActive && (tickEndNow - lastDragGeometryChangeTime) > 0.32 {
                 // 在无关软件长按框选文字且超过 320ms 无受保护窗口变动时，自动降频至 30Hz 轻探针省电
                 syncEngine.setDragLowPowerProbe(true)
             }
-            // 拖拽期若有新业务窗口冒头（或点击激活了此前未追踪窗），按需补一次轻量认领
-            if fastResult.hasUnclaimedNewWindow || (requestedFullSync && !fastResult.anyGeometryChanged && !leftButtonDown) {
-                if now - lastPulseFullSyncTime >= 0.055 {
-                    lastPulseFullSyncTime = now
+
+            if fastResult.hasUnclaimedNewWindow
+                || (requestedFullSync && !fastResult.anyGeometryChanged && !dragActive && fastResult.revivedWindows.isEmpty) {
+                if tickEndNow - lastPulseFullSyncTime >= 0.055 {
+                    lastPulseFullSyncTime = tickEndNow
                     performSyncSnapshot()
                 }
             }
 
         case .lifecyclePulse:
-            let fastResult = performFastGeometrySync(isDragTrackingTick: false, leftButtonDown: leftButtonDown)
-            // 只要监测到窗口坐标、尺寸或遮挡仍在持续变化（如三指拖移或分屏滑入动画），自动续期满帧快轨绝不断流
+            let fastResult = performFastGeometrySync(dragActive: dragActive)
             if fastResult.anyGeometryChanged {
-                syncEngine.triggerPulse(durationMs: 360)
+                syncEngine.triggerPulse(durationMs: 360, prioritizeFastFirstFrame: true)
             }
-            // 脉冲期内一旦发现受保护进程（含刚冷启动的新进程）冒出新在屏窗口，毫秒级触发全量认领 0ms 盖罩
-            if fastResult.hasUnclaimedNewWindow {
-                let now = CACurrentMediaTime()
-                if now - lastPulseFullSyncTime >= 0.04 {
-                    lastPulseFullSyncTime = now
+            if fastResult.hasUnclaimedNewWindow && fastResult.revivedWindows.isEmpty {
+                let pulseNow = CACurrentMediaTime()
+                if pulseNow - lastPulseFullSyncTime >= 0.040 {
+                    lastPulseFullSyncTime = pulseNow
                     performSyncSnapshot()
                 }
             }
@@ -984,30 +2457,32 @@ public final class WindowTracker {
 
     private struct FastSyncResult {
         let hasUnclaimedNewWindow: Bool
+        let revivedWindows: [RevivedWindowVerification]
         let anyGeometryChanged: Bool
     }
 
     /// 零跨进程 AX IPC 几何快轨（单帧 < 1ms）：
     /// 1. 直接读取 WindowServer 实时坐标、叠放序与上层遮挡；
-    /// 2. 跨最小化还原的老整应用窗口首帧零 AX 等待直接复活盖罩；
-    /// 3. 纯平移拖拽走零重算直通快道 + 硬件光标同步前瞻补偿，突破跨进程 40ms 延迟墙
+    /// 2. 跨最小化还原的老整应用与浏览器窗口经动画门控放行后首帧零 AX 阻塞直接复活盖罩，再异步单窗复核；
+    /// 3. 纯平移拓扑校验通过后走零重算直通快道 + 硬件光标抓点前瞻补偿，突破跨进程 40ms 延迟墙
     @discardableResult
     private func performFastGeometrySync(
-        isDragTrackingTick: Bool,
-        leftButtonDown: Bool,
+        dragActive: Bool,
         forceSyncAllOrigins: Bool = false
     ) -> FastSyncResult {
         guard isRunning else {
-            return FastSyncResult(hasUnclaimedNewWindow: false, anyGeometryChanged: false)
+            return FastSyncResult(hasUnclaimedNewWindow: false, revivedWindows: [], anyGeometryChanged: false)
         }
         guard configStore.globalSettings.isGlobalEnabled else {
+            activePredictedFramesByWindowID.removeAll()
             publishSnapshots([])
-            return FastSyncResult(hasUnclaimedNewWindow: false, anyGeometryChanged: false)
+            return FastSyncResult(hasUnclaimedNewWindow: false, revivedWindows: [], anyGeometryChanged: false)
         }
 
         let now = CACurrentMediaTime()
+        lastVerifiedFastSyncAt = now
         if !pendingMinimizingWindows.isEmpty {
-            pendingMinimizingWindows = pendingMinimizingWindows.filter { $0.value > now }
+            pendingMinimizingWindows = pendingMinimizingWindows.filter { $0.value.deadline > now }
         }
 
         let excludedOverlayIDs = excludedOcclusionWindowIDsProvider?() ?? []
@@ -1029,19 +2504,54 @@ public final class WindowTracker {
         latestSystemZOrderByWindowID = zOrderByWindowID
         latestFrontToBackWindowIDs = orderedWindowIDs
 
+        if minimizeRestoreGate.hasAnyState {
+            minimizeRestoreGate.syncOffScreenWindows(
+                onScreenWindowIDs: Set(onScreenByWindowID.keys),
+                now: now
+            )
+        }
+
+        var hasSuppressedMinimizeRestore = false
+        var minSuppressRemainingSeconds = CFTimeInterval.greatestFiniteMagnitude
+
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let currentMouse = NSEvent.mouseLocation
+        let previousMouseForClaim: CGPoint? = {
+            if let prev = previousMouseLocationForClaim,
+               (now - lastLeftMouseEventAt) <= Self.freshMouseSampleMaxAgeSeconds {
+                return prev
+            }
+            return nil
+        }()
 
-        var updated: [TrackedWindowInfo] = []
-        updated.reserveCapacity(trackedWindows.count)
+        struct SurvivingWindowFrame {
+            let existing: TrackedWindowInfo
+            let entry: SystemWindowEntry
+            let frameMoved: Bool
+            let sizeChanged: Bool
+            let appKitFrame: CGRect
+            let screenLabel: String
+            let targetIdx: Int?
+            let newZOrder: Int
+            let isAppActive: Bool
+            let occlusions: [OcclusionRegion]
+        }
+
+        var survivingFrames: [SurvivingWindowFrame] = []
+        survivingFrames.reserveCapacity(trackedWindows.count)
         var trackedIDs = Set<CGWindowID>()
         var anyGeometryChanged = false
         var anyStructureOrMetadataChanged = false
-        var anyOriginChanged = false
-        var fastOriginsByWindowID: [CGWindowID: CGRect] = [:]
+        var anySizeChanged = false
+        var movedPureTranslationCandidates: [(windowID: CGWindowID, appKitFrame: CGRect, realDX: CGFloat, realDY: CGFloat)] = []
 
         for existing in trackedWindows {
             if pendingMinimizingWindows[existing.windowID] != nil {
+                anyGeometryChanged = true
+                anyStructureOrMetadataChanged = true
+                continue
+            }
+            if targetAppsByPID[existing.ownerPID]?.app.isHidden == true {
                 anyGeometryChanged = true
                 anyStructureOrMetadataChanged = true
                 continue
@@ -1056,17 +2566,57 @@ public final class WindowTracker {
                 continue
             }
 
+            if minimizeRestoreGate.isMinimized(existing.windowID) {
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                switch minimizeRestoreGate.evaluateOnScreen(
+                    windowID: existing.windowID,
+                    currentSize: entry.cgBounds.size,
+                    reduceMotion: reduceMotion,
+                    now: now
+                ) {
+                case .suppress(let remainingSeconds, let isFirstDetection):
+                    hasSuppressedMinimizeRestore = true
+                    minSuppressRemainingSeconds = min(minSuppressRemainingSeconds, remainingSeconds)
+                    if isFirstDetection {
+                        AppLogger.tracker.info(
+                            "最小化窗口还原动画门控拦截(快轨在屏): windowID=\(existing.windowID, privacy: .public), size=\(Int(entry.cgBounds.width), privacy: .public)x\(Int(entry.cgBounds.height), privacy: .public)"
+                        )
+                    }
+                    anyGeometryChanged = true
+                    anyStructureOrMetadataChanged = true
+                    continue
+                case .allowWithSoftFade:
+                    AppLogger.tracker.info(
+                        "最小化窗口还原落位放行(快轨): windowID=\(existing.windowID, privacy: .public), softFade=true"
+                    )
+                    anyStructureOrMetadataChanged = true
+                case .allowWithoutSoftFade, .notTracked:
+                    break
+                }
+            }
+
             trackedIDs.insert(existing.windowID)
             let frameMoved = (entry.cgBounds != existing.cgFrame)
-            let sizeChanged = abs(entry.cgBounds.width - existing.cgFrame.width) >= 0.5
-                || abs(entry.cgBounds.height - existing.cgFrame.height) >= 0.5
+            let sizeChanged = abs(entry.cgBounds.width - existing.cgFrame.width) >= 0.25
+                || abs(entry.cgBounds.height - existing.cgFrame.height) >= 0.25
             if frameMoved {
                 anyGeometryChanged = true
             }
             if sizeChanged {
+                anySizeChanged = true
                 anyStructureOrMetadataChanged = true
-                if dragTranslationState?.windowID == existing.windowID {
-                    dragTranslationState = nil
+                if let meta = rememberedProtectedWindowMetaByID[existing.windowID] {
+                    rememberedProtectedWindowMetaByID[existing.windowID] = RememberedProtectedWindowMeta(
+                        ownerPID: meta.ownerPID,
+                        bundleIdentifier: meta.bundleIdentifier,
+                        appName: meta.appName,
+                        isMainWindow: meta.isMainWindow,
+                        isStandardWindow: meta.isStandardWindow,
+                        triggerMode: meta.triggerMode,
+                        matchedRuleID: meta.matchedRuleID,
+                        matchedRuleName: meta.matchedRuleName,
+                        lastKnownNormalSize: entry.cgBounds.size
+                    )
                 }
             }
 
@@ -1086,34 +2636,157 @@ public final class WindowTracker {
                 primaryHeight: primaryHeight,
                 knownTargetIndex: targetIdx
             )
-            if occlusions != existing.occlusions {
+
+            let isAppActive = (existing.ownerPID == frontmostPID)
+            let newZOrder = targetIdx ?? existing.zOrderIndex
+            if isAppActive != existing.isAppActive {
+                anyStructureOrMetadataChanged = true
+            }
+
+            if !sizeChanged && frameMoved {
+                let realDX = appKitFrame.origin.x - existing.appKitFrame.origin.x
+                let realDY = appKitFrame.origin.y - existing.appKitFrame.origin.y
+                if abs(realDX) >= 1.0 || abs(realDY) >= 1.0 {
+                    movedPureTranslationCandidates.append((existing.windowID, appKitFrame, realDX, realDY))
+                }
+            }
+
+            survivingFrames.append(
+                SurvivingWindowFrame(
+                    existing: existing,
+                    entry: entry,
+                    frameMoved: frameMoved,
+                    sizeChanged: sizeChanged,
+                    appKitFrame: appKitFrame,
+                    screenLabel: screenLabel,
+                    targetIdx: targetIdx,
+                    newZOrder: newZOrder,
+                    isAppActive: isAppActive,
+                    occlusions: occlusions
+                )
+            )
+        }
+
+        // 拖拽预测器状态维护：非拖拽立刻清零；发现任意缩放立即锁定为缩放禁用平移前瞻；支持迟到平移认领（三指拖移）
+        if !dragActive {
+            if dragTranslationPredictor.hasAnyState || !activePredictedFramesByWindowID.isEmpty {
+                dragTranslationPredictor.reset()
+                activePredictedFramesByWindowID.removeAll()
+            }
+        } else if anySizeChanged {
+            if dragTranslationPredictor.hasAnyState {
+                dragTranslationPredictor.lockAsResize()
+            }
+            activePredictedFramesByWindowID.removeAll()
+        } else if !dragTranslationPredictor.hasAnyState && movedPureTranslationCandidates.count == 1 {
+            let candidate = movedPureTranslationCandidates[0]
+            let claimed = dragTranslationPredictor.tryClaimLateTranslation(
+                windowID: candidate.windowID,
+                windowFrame: candidate.appKitFrame,
+                realDX: candidate.realDX,
+                realDY: candidate.realDY,
+                currentMouse: currentMouse,
+                previousMouse: previousMouseForClaim,
+                allowNearWindowFallback: !sawHardwareLeftButtonDuringDrag,
+                now: now
+            )
+            if claimed && !isDraggingMouse {
+                isDraggingMouse = true
+                lastDragGeometryChangeTime = now
+                syncEngine.setContinuousTracking(true)
+            }
+        }
+
+        // 校验受保护窗口之间的相对 Z 序是否发生变化（过滤无关浮窗导致的全局 zOrderIndex 跳动）
+        if survivingFrames.count > 1 && !anyStructureOrMetadataChanged {
+            let oldOrder = survivingFrames
+                .sorted { $0.existing.zOrderIndex < $1.existing.zOrderIndex }
+                .map(\.existing.windowID)
+            let newOrder = survivingFrames
+                .sorted { $0.newZOrder < $1.newZOrder }
+                .map(\.existing.windowID)
+            if oldOrder != newOrder {
+                anyStructureOrMetadataChanged = true
+            }
+        }
+
+        var updated: [TrackedWindowInfo] = []
+        updated.reserveCapacity(survivingFrames.count)
+        var anyOriginChanged = false
+        var fastOriginsByWindowID: [CGWindowID: CGRect] = [:]
+        var nextPredictedFramesByWindowID: [CGWindowID: CGRect] = [:]
+
+        for item in survivingFrames {
+            let existing = item.existing
+
+            // 精细拓扑校验：仅当“是否完全遮挡 / 是否有同层压盖 / 物理夹层漂移 / 非夹层挖洞区变更”时才回退全量发布
+            let hadSameLayerOccluder = existing.occlusions.contains(where: \.needsMaskCutout)
+            let hasSameLayerOccluder = item.occlusions.contains(where: \.needsMaskCutout)
+            if hadSameLayerOccluder != hasSameLayerOccluder {
                 anyGeometryChanged = true
                 anyStructureOrMetadataChanged = true
             }
 
-            let isAppActive = (existing.ownerPID == frontmostPID)
-            let newZOrder = targetIdx ?? existing.zOrderIndex
-            if isAppActive != existing.isAppActive || newZOrder != existing.zOrderIndex {
+            let wasFullyOccluded = OcclusionCalculator.isFullyOccluded(
+                frameAppKit: existing.appKitFrame,
+                occlusions: existing.occlusions
+            )
+            let isNowFullyOccluded = OcclusionCalculator.isFullyOccluded(
+                frameAppKit: item.appKitFrame,
+                occlusions: item.occlusions
+            )
+            if wasFullyOccluded != isNowFullyOccluded {
+                anyGeometryChanged = true
                 anyStructureOrMetadataChanged = true
             }
 
-            // 仅对确认正在左键纯平移的目标窗口计算硬件光标同步前瞻坐标，停手或撞墙瞬间自动回正
-            let hadPreviousPrediction = (dragTranslationState?.windowID == existing.windowID)
-                && ((dragTranslationState?.lastPredictedOffset ?? .zero) != .zero)
+            let sandwichState = overlaySandwichStateProvider?(existing.windowID)
+            if let sandwichState {
+                if sandwichState.needsFullSync {
+                    anyStructureOrMetadataChanged = true
+                }
+                if sandwichState.isInPhysicalSandwich {
+                    if OcclusionCalculator.needsPhysicalSandwichReorder(
+                        targetWindowID: existing.windowID,
+                        overlayWindowNumber: sandwichState.overlayWindowNumber,
+                        systemZOrderByWindowID: zOrderByWindowID,
+                        frontToBackWindowIDs: orderedWindowIDs,
+                        ownOverlayWindowIDs: excludedOverlayIDs
+                    ) {
+                        anyStructureOrMetadataChanged = true
+                    }
+                } else {
+                    let oldCutouts = existing.occlusions.filter(\.needsMaskCutout)
+                    let newCutouts = item.occlusions.filter(\.needsMaskCutout)
+                    if oldCutouts != newCutouts {
+                        anyGeometryChanged = true
+                        anyStructureOrMetadataChanged = true
+                    }
+                }
+            } else if item.occlusions != existing.occlusions {
+                anyGeometryChanged = true
+                anyStructureOrMetadataChanged = true
+            }
+
+            let hadPreviousPrediction = dragTranslationPredictor.hadPreviousPrediction(for: existing.windowID)
             let displayAppKitFrame: CGRect
-            if isDragTrackingTick && leftButtonDown && !sizeChanged &&
-                (dragCandidateWindowID == existing.windowID || dragTranslationState?.windowID == existing.windowID) {
-                displayAppKitFrame = computePredictedDragFrame(
+            if dragActive && !item.sizeChanged && dragTranslationPredictor.matchesTarget(existing.windowID) {
+                let outputLeadSeconds = resolveOutputLeadSeconds(for: item.appKitFrame)
+                displayAppKitFrame = dragTranslationPredictor.predictFrame(
                     windowID: existing.windowID,
-                    realAppKitFrame: appKitFrame,
+                    realAppKitFrame: item.appKitFrame,
                     currentMouse: currentMouse,
+                    outputLeadSeconds: outputLeadSeconds,
                     now: now
                 )
             } else {
-                displayAppKitFrame = appKitFrame
+                displayAppKitFrame = item.appKitFrame
             }
 
-            if frameMoved || displayAppKitFrame != appKitFrame || hadPreviousPrediction || forceSyncAllOrigins {
+            if displayAppKitFrame != item.appKitFrame {
+                nextPredictedFramesByWindowID[existing.windowID] = displayAppKitFrame
+            }
+            if item.frameMoved || displayAppKitFrame != item.appKitFrame || hadPreviousPrediction || forceSyncAllOrigins {
                 anyOriginChanged = true
                 fastOriginsByWindowID[existing.windowID] = displayAppKitFrame
             }
@@ -1124,30 +2797,30 @@ public final class WindowTracker {
                     ownerPID: existing.ownerPID,
                     bundleIdentifier: existing.bundleIdentifier,
                     appName: existing.appName,
-                    layer: entry.layer,
-                    cgFrame: entry.cgBounds,
-                    appKitFrame: appKitFrame,
+                    layer: item.entry.layer,
+                    cgFrame: item.entry.cgBounds,
+                    appKitFrame: item.appKitFrame,
                     isMainWindow: existing.isMainWindow,
                     isFocusedWindow: existing.isFocusedWindow,
-                    isAppActive: isAppActive,
+                    isAppActive: item.isAppActive,
                     windowTitle: existing.windowTitle,
                     cachedURL: existing.cachedURL,
                     matchedRuleID: existing.matchedRuleID,
                     matchedRuleName: existing.matchedRuleName,
-                    screenLabel: screenLabel,
-                    occlusions: occlusions,
-                    zOrderIndex: newZOrder
+                    screenLabel: item.screenLabel,
+                    occlusions: item.occlusions,
+                    zOrderIndex: item.newZOrder
                 )
             )
         }
 
         // 扫描在屏普通窗口：
-        // 1. 若属于跨最小化记忆的整应用老窗口，首帧零 AX 阻塞直接复活盖罩（砍掉还原落位后 200ms+ 白屏）；
+        // 1. 若属于跨最小化记忆的已认证窗口（整应用或浏览器），经动画门控放行后首帧零 AX 阻塞直接复活盖罩；
         // 2. 其余未认领窗口或刚冷启动新进程触发脉冲全量认领
         let activeTargetBundles = configStore.activeTargetBundleIdentifiers
-        let enabledWholeAppRulesByID: [UUID: AppPrivacyRule] = Dictionary(
+        let enabledRulesByID: [UUID: AppPrivacyRule] = Dictionary(
             uniqueKeysWithValues: configStore.rules
-                .filter { $0.isEnabled && $0.triggerMode == .wholeApp }
+                .filter(\.isEnabled)
                 .map { ($0.id, $0) }
         )
         if knownNonTargetPIDs.count > 256 {
@@ -1156,7 +2829,7 @@ public final class WindowTracker {
 
         var foundUnclaimed = false
         var needsObserverReconcile = false
-        var anyRevived = false
+        var revivedWindows: [RevivedWindowVerification] = []
 
         if !activeTargetBundles.isEmpty {
             for (index, entry) in frontToBackWindows.enumerated() {
@@ -1169,11 +2842,41 @@ public final class WindowTracker {
                       pendingMinimizingWindows[entry.windowID] == nil else {
                     continue
                 }
+                if targetAppsByPID[entry.ownerPID]?.app.isHidden == true {
+                    continue
+                }
 
-                // 跨最小化老窗口零等待首帧复活：不阻塞等目标 App 主线程回复 AX 属性
-                if let meta = rememberedWholeAppWindowMetaByID[entry.windowID],
+                // 最小化还原动画门控：处于变形过渡期的窗拦截不提前弹黑框
+                if minimizeRestoreGate.isMinimized(entry.windowID) {
+                    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    switch minimizeRestoreGate.evaluateOnScreen(
+                        windowID: entry.windowID,
+                        currentSize: entry.cgBounds.size,
+                        reduceMotion: reduceMotion,
+                        now: now
+                    ) {
+                    case .suppress(let remainingSeconds, let isFirstDetection):
+                        hasSuppressedMinimizeRestore = true
+                        minSuppressRemainingSeconds = min(minSuppressRemainingSeconds, remainingSeconds)
+                        if isFirstDetection {
+                            AppLogger.tracker.info(
+                                "检测到最小化窗口开始还原，启动动画门控拦截(快轨): windowID=\(entry.windowID, privacy: .public), waitMs=\(Int(remainingSeconds * 1000), privacy: .public), size=\(Int(entry.cgBounds.width), privacy: .public)x\(Int(entry.cgBounds.height), privacy: .public)"
+                            )
+                        }
+                        continue
+                    case .allowWithSoftFade:
+                        AppLogger.tracker.info(
+                            "最小化窗口还原动画落位放行(快轨复活): windowID=\(entry.windowID, privacy: .public), softFade=true, size=\(Int(entry.cgBounds.width), privacy: .public)x\(Int(entry.cgBounds.height), privacy: .public)"
+                        )
+                    case .allowWithoutSoftFade, .notTracked:
+                        break
+                    }
+                }
+
+                // 跨最小化/切空间老窗口零等待首帧复活（整应用 + 浏览器双模式）
+                if let meta = rememberedProtectedWindowMetaByID[entry.windowID],
                    meta.ownerPID == entry.ownerPID,
-                   let liveRule = enabledWholeAppRulesByID[meta.matchedRuleID] {
+                   let liveRule = enabledRulesByID[meta.matchedRuleID] {
                     let appKitFrame = OcclusionCalculator.cgRectToAppKit(entry.cgBounds, primaryHeight: primaryHeight)
                     let screenLabel = OcclusionCalculator.screenLabel(for: appKitFrame)
                     let occlusions = OcclusionCalculator.computeOcclusions(
@@ -1207,15 +2910,20 @@ public final class WindowTracker {
                         )
                     )
                     trackedIDs.insert(entry.windowID)
-                    anyRevived = true
+                    revivedWindows.append(
+                        RevivedWindowVerification(
+                            windowID: entry.windowID,
+                            ownerPID: entry.ownerPID,
+                            bundleIdentifier: meta.bundleIdentifier,
+                            triggerMode: liveRule.triggerMode
+                        )
+                    )
                     anyGeometryChanged = true
                     anyStructureOrMetadataChanged = true
-                    foundUnclaimed = true
                     continue
                 }
 
                 if observersByPID[entry.ownerPID] != nil {
-                    // 跳过本轮已检阅确认无需盖罩的在屏老窗（如 Chrome 工作标签页、透明辅助窗），彻底消灭脉冲期每秒 25 次假新窗空跑
                     if inspectedUnmatchedOnScreenWindowIDs.contains(entry.windowID) {
                         continue
                     }
@@ -1244,7 +2952,7 @@ public final class WindowTracker {
             updateBrowserFallbackPolling()
         }
 
-        if anyRevived {
+        if !revivedWindows.isEmpty {
             updated.sort { lhs, rhs in
                 if lhs.bundleIdentifier != rhs.bundleIdentifier {
                     return lhs.bundleIdentifier < rhs.bundleIdentifier
@@ -1256,116 +2964,232 @@ public final class WindowTracker {
             }
         }
 
-        // 纯平移直通快道：绕过整套状态表重建与 SwiftUI 通知，直接同步遮罩原点并当帧提交给合成器
-        if !anyStructureOrMetadataChanged && anyOriginChanged && !fastOriginsByWindowID.isEmpty,
+        let hadActivePredictionsBefore = !activePredictedFramesByWindowID.isEmpty
+        activePredictedFramesByWindowID = nextPredictedFramesByWindowID
+
+        // 纯平移直通快道：仅鼠标拖拽中或松手归正时直接提交原点；快捷键/分屏工具瞬移窗口走常规发布，同步刷新聚光灯与悬停态
+        let canUseFastOriginShortcut = (dragActive || forceSyncAllOrigins)
+            && !anyStructureOrMetadataChanged
+            && (anyOriginChanged || !fastOriginsByWindowID.isEmpty)
+        if canUseFastOriginShortcut,
            let fastSync = onFastOriginSync {
-            trackedWindows = updated
-            fastSync(fastOriginsByWindowID)
-        } else {
-            publishSnapshots(updated)
-            // 若存在预测坐标偏移且走了完整发布，顺手立刻把预测原点覆写到遮罩上，消除切换帧跳动
-            if !fastOriginsByWindowID.isEmpty && dragTranslationState != nil {
-                onFastOriginSync?(fastOriginsByWindowID)
+            if updated != trackedWindows {
+                trackedWindows = updated
             }
+            if !fastOriginsByWindowID.isEmpty {
+                fastSync(fastOriginsByWindowID)
+            }
+        } else {
+            let forceNotify = !nextPredictedFramesByWindowID.isEmpty || hadActivePredictionsBefore
+            publishSnapshots(updated, forceNotify: forceNotify)
         }
 
-        return FastSyncResult(hasUnclaimedNewWindow: foundUnclaimed, anyGeometryChanged: anyGeometryChanged)
+        if !revivedWindows.isEmpty {
+            schedulePostRevivalVerification(for: revivedWindows)
+        }
+
+        maintainMinimizeRestoreKeepAlive(
+            hasSuppressed: hasSuppressedMinimizeRestore,
+            minRemainingSeconds: minSuppressRemainingSeconds,
+            now: now
+        )
+
+        return FastSyncResult(
+            hasUnclaimedNewWindow: foundUnclaimed,
+            revivedWindows: revivedWindows,
+            anyGeometryChanged: anyGeometryChanged
+        )
     }
 
-    /// 计算受限幅、分轴撞墙保护与停手零过冲的硬件光标同步前瞻矩形
-    private func computePredictedDragFrame(
-        windowID: CGWindowID,
-        realAppKitFrame: CGRect,
-        currentMouse: CGPoint,
-        now: CFTimeInterval
-    ) -> CGRect {
-        guard var state = dragTranslationState, state.windowID == windowID else {
-            dragTranslationState = DragTranslationState(
-                windowID: windowID,
-                lastRealOrigin: realAppKitFrame.origin,
-                lastMouseLocation: currentMouse,
-                lastSampleTime: now,
-                consecutiveFollowFrames: 0,
-                smoothedVelocity: .zero,
-                lastPredictedOffset: .zero
-            )
-            return realAppKitFrame
-        }
-
-        let dt = now - state.lastSampleTime
-        let realDX = realAppKitFrame.origin.x - state.lastRealOrigin.x
-        let realDY = realAppKitFrame.origin.y - state.lastRealOrigin.y
-        let mouseDX = currentMouse.x - state.lastMouseLocation.x
-        let mouseDY = currentMouse.y - state.lastMouseLocation.y
-
-        let windowMoved = abs(realDX) >= 0.5 || abs(realDY) >= 0.5
-        let sameDirectionX = (realDX == 0 && abs(mouseDX) < 0.5) || (realDX * mouseDX > 0)
-        let sameDirectionY = (realDY == 0 && abs(mouseDY) < 0.5) || (realDY * mouseDY > 0)
-
-        if windowMoved && (sameDirectionX || sameDirectionY) {
-            state.consecutiveFollowFrames = min(state.consecutiveFollowFrames + 1, 10)
-        } else if abs(mouseDX) < 0.4 && abs(mouseDY) < 0.4 && !windowMoved {
-            state.consecutiveFollowFrames = max(0, state.consecutiveFollowFrames - 1)
-        }
-
-        var vx = state.smoothedVelocity.dx
-        var vy = state.smoothedVelocity.dy
-
-        if dt >= 0.002 && dt <= 0.080 {
-            let safeDt = CGFloat(dt)
-            // X 轴独立判断：撞墙（鼠标动但窗不动）、停手或急转弯立刻清零速度防过冲
-            if abs(mouseDX) < 0.35 || (abs(realDX) < 0.25 && abs(mouseDX) >= 1.5) || (mouseDX * vx < 0) {
-                vx = 0
-            } else if abs(realDX) >= 0.25 && (realDX * mouseDX > 0) {
-                let instVX = realDX / safeDt
-                vx = (vx == 0) ? instVX : (vx * 0.35 + instVX * 0.65)
-            } else {
-                vx *= 0.4
+    /// 按目标窗口当前所在显示器的刷新周期自适应计算拖拽事件直推输出前瞻时长（秒）
+    /// 基于真机事件直推实测底噪精确标定：180Hz 屏约 6.8ms、120Hz 屏约 8.5ms、60Hz 屏封顶 12.0ms
+    private func resolveOutputLeadSeconds(for appKitFrame: CGRect) -> CFTimeInterval {
+        let center = CGPoint(x: appKitFrame.midX, y: appKitFrame.midY)
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) })
+            ?? NSScreen.screens.max { lhs, rhs in
+                let lhsOverlap = lhs.frame.intersection(appKitFrame)
+                let rhsOverlap = rhs.frame.intersection(appKitFrame)
+                let lhsArea = lhsOverlap.isNull ? 0 : lhsOverlap.width * lhsOverlap.height
+                let rhsArea = rhsOverlap.isNull ? 0 : rhsOverlap.width * rhsOverlap.height
+                return lhsArea < rhsArea
             }
+            ?? NSScreen.screens.first
+        let fps = Double(max(60, screen?.maximumFramesPerSecond ?? 60))
+        let adaptive = 0.0034 + (0.61 / fps)
+        return max(0.006, min(0.012, adaptive))
+    }
 
-            // Y 轴独立判断：顶部撞菜单栏时 Y 轴立刻归零而 X 轴继续跟手
-            if abs(mouseDY) < 0.35 || (abs(realDY) < 0.25 && abs(mouseDY) >= 1.5) || (mouseDY * vy < 0) {
-                vy = 0
-            } else if abs(realDY) >= 0.25 && (realDY * mouseDY > 0) {
-                let instVY = realDY / safeDt
-                vy = (vy == 0) ? instVY : (vy * 0.35 + instVY * 0.65)
-            } else {
-                vy *= 0.4
+    // MARK: - 零等待复活后的轻量单窗异步复核
+
+    private func schedulePostRevivalVerification(for revivedWindows: [RevivedWindowVerification]) {
+        for item in revivedWindows {
+            switch item.triggerMode {
+            case .browserKeywords:
+                guard revivalBrowserVerifyTasksByWindowID[item.windowID] == nil else { continue }
+                revivalBrowserVerifyTasksByWindowID[item.windowID] = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(16))
+                    } catch {
+                        return
+                    }
+                    guard let self, self.isRunning else { return }
+                    self.revivalBrowserVerifyTasksByWindowID.removeValue(forKey: item.windowID)
+                    self.verifyRevivedBrowserWindow(item, attempt: 0)
+                }
+
+            case .wholeApp:
+                guard revivalWholeAppReconcileTasksByPID[item.ownerPID] == nil else { continue }
+                revivalWholeAppReconcileTasksByPID[item.ownerPID] = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        return
+                    }
+                    guard let self, self.isRunning else { return }
+                    self.revivalWholeAppReconcileTasksByPID.removeValue(forKey: item.ownerPID)
+                    self.reconcileRevivedWholeAppProcess(pid: item.ownerPID)
+                }
+            }
+        }
+    }
+
+    /// 浏览器复活窗口单窗复核：16ms 后读取真实标题并重配规则，若首帧属性未就绪最多再补 2 次 35ms 轻量重试，不再命中则无感撤罩
+    private func verifyRevivedBrowserWindow(_ item: RevivedWindowVerification, attempt: Int = 0) {
+        guard isRunning,
+              let trackedIndex = trackedWindows.firstIndex(where: { $0.windowID == item.windowID }) else {
+            return
+        }
+
+        func scheduleRetryIfNeeded() {
+            guard attempt < 2, revivalBrowserVerifyTasksByWindowID[item.windowID] == nil else {
+                return
+            }
+            revivalBrowserVerifyTasksByWindowID[item.windowID] = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(35))
+                } catch {
+                    return
+                }
+                guard let self, self.isRunning else { return }
+                self.revivalBrowserVerifyTasksByWindowID.removeValue(forKey: item.windowID)
+                self.verifyRevivedBrowserWindow(item, attempt: attempt + 1)
+            }
+        }
+
+        let axApp = AXUIElementCreateApplication(item.ownerPID)
+        let axWindows = fetchAXWindows(for: axApp)
+        if let observer = observersByPID[item.ownerPID] {
+            attachWindowLevelNotifications(for: item.ownerPID, windows: axWindows, observer: observer)
+        }
+        guard !axWindows.isEmpty else {
+            scheduleRetryIfNeeded()
+            return
+        }
+
+        var targetAXWindow: AXUIElement?
+        if Self.axGetWindowSymbol != nil {
+            for axWin in axWindows {
+                if fastResolveAXWindowID(axWin) == item.windowID {
+                    targetAXWindow = axWin
+                    break
+                }
             }
         } else {
-            vx = 0
-            vy = 0
+            let trackedCGFrame = trackedWindows[trackedIndex].cgFrame
+            var bestScore = CGFloat.greatestFiniteMagnitude
+            for axWin in axWindows {
+                guard let axFrame = readAXWindowFrame(from: axWin) else { continue }
+                let score = abs(axFrame.origin.x - trackedCGFrame.origin.x)
+                    + abs(axFrame.origin.y - trackedCGFrame.origin.y)
+                    + abs(axFrame.width - trackedCGFrame.width)
+                    + abs(axFrame.height - trackedCGFrame.height)
+                if score < bestScore && score <= 48 {
+                    bestScore = score
+                    targetAXWindow = axWin
+                }
+            }
         }
 
-        var predictX: CGFloat = 0
-        var predictY: CGFloat = 0
-        if state.consecutiveFollowFrames >= 2 {
-            predictX = max(-Self.dragPredictionMaxOffset, min(Self.dragPredictionMaxOffset, vx * Self.dragPredictionLeadSeconds))
-            predictY = max(-Self.dragPredictionMaxOffset, min(Self.dragPredictionMaxOffset, vy * Self.dragPredictionLeadSeconds))
-            if abs(predictX) < 1.0 { predictX = 0 }
-            if abs(predictY) < 1.0 { predictY = 0 }
+        guard let axWin = targetAXWindow,
+              let title = readStringAttribute(from: axWin, attribute: kAXTitleAttribute as CFString) else {
+            scheduleRetryIfNeeded()
+            return
         }
 
-        state.lastRealOrigin = realAppKitFrame.origin
-        state.lastMouseLocation = currentMouse
-        state.lastSampleTime = now
-        state.smoothedVelocity = CGVector(dx: vx, dy: vy)
-        state.lastPredictedOffset = CGVector(dx: predictX, dy: predictY)
-        dragTranslationState = state
+        ruleMatcher.invalidateWindow(item.windowID)
+        let enabledRules = configStore.enabledRules(for: item.bundleIdentifier)
+        if let matchResult = ruleMatcher.match(
+            bundleIdentifier: item.bundleIdentifier,
+            windowID: item.windowID,
+            windowTitle: title,
+            axWindow: axWin,
+            rules: enabledRules
+        ) {
+            let matchedRule = enabledRules.first { $0.id == matchResult.ruleID }
+            guard let liveIndex = trackedWindows.firstIndex(where: { $0.windowID == item.windowID }) else {
+                return
+            }
+            let current = trackedWindows[liveIndex]
+            let existingMeta = rememberedProtectedWindowMetaByID[item.windowID]
+            let updatedInfo = TrackedWindowInfo(
+                windowID: current.windowID,
+                ownerPID: current.ownerPID,
+                bundleIdentifier: current.bundleIdentifier,
+                appName: current.appName,
+                layer: current.layer,
+                cgFrame: current.cgFrame,
+                appKitFrame: current.appKitFrame,
+                isMainWindow: current.isMainWindow,
+                isFocusedWindow: current.isFocusedWindow,
+                isAppActive: current.isAppActive,
+                windowTitle: title,
+                cachedURL: matchResult.resolvedURL,
+                matchedRuleID: matchResult.ruleID,
+                matchedRuleName: matchResult.ruleName,
+                screenLabel: current.screenLabel,
+                occlusions: current.occlusions,
+                zOrderIndex: current.zOrderIndex
+            )
+            rememberedProtectedWindowMetaByID[item.windowID] = RememberedProtectedWindowMeta(
+                ownerPID: current.ownerPID,
+                bundleIdentifier: current.bundleIdentifier,
+                appName: current.appName,
+                isMainWindow: current.isMainWindow,
+                isStandardWindow: existingMeta?.isStandardWindow ?? current.isMainWindow,
+                triggerMode: matchedRule?.triggerMode ?? item.triggerMode,
+                matchedRuleID: matchResult.ruleID,
+                matchedRuleName: matchResult.ruleName,
+                lastKnownNormalSize: current.cgFrame.size
+            )
+            if updatedInfo != current {
+                var next = trackedWindows
+                next[liveIndex] = updatedInfo
+                publishSnapshots(next)
+            }
+        } else {
+            rememberedProtectedWindowMetaByID.removeValue(forKey: item.windowID)
+            inspectedUnmatchedOnScreenWindowIDs.insert(item.windowID)
+            let filtered = trackedWindows.filter { $0.windowID != item.windowID }
+            AppLogger.tracker.info("浏览器复活单窗复核不再命中规则，已无感撤罩并清除记忆: windowID=\(item.windowID, privacy: .public)")
+            publishSnapshots(filtered)
+        }
+    }
 
-        guard predictX != 0 || predictY != 0 else { return realAppKitFrame }
-        return CGRect(
-            x: realAppKitFrame.origin.x + predictX,
-            y: realAppKitFrame.origin.y + predictY,
-            width: realAppKitFrame.width,
-            height: realAppKitFrame.height
-        )
+    private func reconcileRevivedWholeAppProcess(pid: pid_t) {
+        guard isRunning, let observer = observersByPID[pid] else { return }
+        let axApp = AXUIElementCreateApplication(pid)
+        let windows = fetchAXWindows(for: axApp)
+        if !windows.isEmpty {
+            attachWindowLevelNotifications(for: pid, windows: windows, observer: observer)
+        }
     }
 
     // MARK: - 核心快照融合计算
 
     private func performSyncSnapshot() {
         guard isRunning else { return }
+        activePredictedFramesByWindowID.removeAll()
+
         guard configStore.globalSettings.isGlobalEnabled else {
             publishSnapshots([])
             return
@@ -1378,15 +3202,15 @@ public final class WindowTracker {
         }
 
         let now = CACurrentMediaTime()
+        lastVerifiedFastSyncAt = now
         if !pendingMinimizingWindows.isEmpty {
-            pendingMinimizingWindows = pendingMinimizingWindows.filter { $0.value > now }
+            pendingMinimizingWindows = pendingMinimizingWindows.filter { $0.value.deadline > now }
         }
 
         let excludedOverlayIDs = excludedOcclusionWindowIDsProvider?() ?? []
         let primaryHeight = OcclusionCalculator.primaryScreenHeight()
         let frontToBackWindows = OcclusionCalculator.captureOnScreenWindows()
 
-        // 按进程分组在屏普通窗口，并记录系统从前到后真实叠放序号
         var onScreenByWindowID: [CGWindowID: SystemWindowEntry] = [:]
         var zOrderByWindowID: [CGWindowID: Int] = [:]
         var orderedWindowIDs: [CGWindowID] = []
@@ -1406,8 +3230,17 @@ public final class WindowTracker {
         latestSystemZOrderByWindowID = zOrderByWindowID
         latestFrontToBackWindowIDs = orderedWindowIDs
 
+        if minimizeRestoreGate.hasAnyState {
+            minimizeRestoreGate.syncOffScreenWindows(
+                onScreenWindowIDs: Set(onScreenByWindowID.keys),
+                now: now
+            )
+        }
+
+        var hasSuppressedMinimizeRestore = false
+        var minSuppressRemainingSeconds = CFTimeInterval.greatestFiniteMagnitude
+
         let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        // 直接使用仅含 2~3 条的受保护进程缓存表，彻底消除每次全量同步遍历全系统近 200 个进程向 launchservicesd 发同步 XPC
         let runningTargets = targetAppsByPID.values.filter { info in
             targetBundleIDs.contains(info.bundleIdentifier) && !info.app.isTerminated && !info.app.isHidden
         }
@@ -1422,7 +3255,6 @@ public final class WindowTracker {
             let appName = info.appName
             let isAppActive = (pid == frontmostPID)
 
-            // 先检查该进程当前活跃空间是否至少有一个可见普通窗口，避免在其它桌面空间白查 AX
             let pidCGWindows = onScreenByPID[pid] ?? []
             guard !pidCGWindows.isEmpty else { continue }
 
@@ -1435,7 +3267,6 @@ public final class WindowTracker {
             let focusedAXWindow = fetchSingleAXElement(from: axApp, attribute: kAXFocusedWindowAttribute as CFString)
             let mainAXWindow = fetchSingleAXElement(from: axApp, attribute: kAXMainWindowAttribute as CFString)
 
-            // 收集当前进程经过尺寸/可见性过滤的标准业务窗口（严格跳过 Qt 透明阴影下拉浮层、搜索气泡与菜单）
             let enabledRulesForApp = configStore.enabledRules(for: bundleID)
             let needsWindowTitle = enabledRulesForApp.contains { $0.triggerMode == .browserKeywords }
 
@@ -1455,9 +3286,9 @@ public final class WindowTracker {
             var aliveAXWindowIDs = Set<CGWindowID>()
             var deferredUnreadyWindowIDs = Set<CGWindowID>()
             var matchedWindowIDsForPID = Set<CGWindowID>()
+            var gateSuppressedWindowIDsForPID = Set<CGWindowID>()
 
             for axWin in axWindows {
-                // 优先直接通过高速符号解析窗口编号，不再白发两次跨进程位置/尺寸 IPC
                 let fallbackAXFrame: CGRect? = (Self.axGetWindowSymbol == nil) ? readAXWindowFrame(from: axWin) : nil
                 let resolvedID = resolveWindowID(
                     axWindow: axWin,
@@ -1469,7 +3300,6 @@ public final class WindowTracker {
                     aliveAXWindowIDs.insert(resolvedID)
                 }
 
-                // 已严格以 WindowServer 在屏列表为准（排除最小化动画中的预隐藏窗），不再因 Qt 滞后翻转的 kAXMinimizedAttribute 拦截还原真窗
                 guard let windowID = resolvedID,
                       pendingMinimizingWindows[windowID] == nil,
                       let cgEntry = onScreenByWindowID[windowID],
@@ -1478,14 +3308,39 @@ public final class WindowTracker {
                     continue
                 }
 
-                // 始终以 WindowServer 实时合成坐标为准，彻底消除微信等应用 AXPosition 滞后 300ms 引起的拖拽拖影
                 let liveCGFrame = cgEntry.cgBounds
                 guard liveCGFrame.width >= Self.minimumWindowDimension,
                       liveCGFrame.height >= Self.minimumWindowDimension else {
                     continue
                 }
 
-                // 复用已核验标准业务窗资格缓存，减少跨进程查询；冷启动属性未就绪时绝不写入永久拒绝缓存防漏罩
+                if minimizeRestoreGate.isMinimized(windowID) {
+                    let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    switch minimizeRestoreGate.evaluateOnScreen(
+                        windowID: windowID,
+                        currentSize: liveCGFrame.size,
+                        reduceMotion: reduceMotion,
+                        now: now
+                    ) {
+                    case .suppress(let remainingSeconds, let isFirstDetection):
+                        gateSuppressedWindowIDsForPID.insert(windowID)
+                        hasSuppressedMinimizeRestore = true
+                        minSuppressRemainingSeconds = min(minSuppressRemainingSeconds, remainingSeconds)
+                        if isFirstDetection {
+                            AppLogger.tracker.info(
+                                "检测到最小化窗口开始还原，启动动画门控拦截(全量轨): windowID=\(windowID, privacy: .public), waitMs=\(Int(remainingSeconds * 1000), privacy: .public), size=\(Int(liveCGFrame.width), privacy: .public)x\(Int(liveCGFrame.height), privacy: .public)"
+                            )
+                        }
+                        continue
+                    case .allowWithSoftFade:
+                        AppLogger.tracker.info(
+                            "最小化窗口还原动画落位放行(全量轨): windowID=\(windowID, privacy: .public), softFade=true, size=\(Int(liveCGFrame.width), privacy: .public)x\(Int(liveCGFrame.height), privacy: .public)"
+                        )
+                    case .allowWithoutSoftFade, .notTracked:
+                        break
+                    }
+                }
+
                 let verifiedKind: VerifiedWindowKind
                 if let cached = verifiedWindowKindByID[windowID] {
                     verifiedKind = cached
@@ -1513,7 +3368,6 @@ public final class WindowTracker {
                 let isAXMain = (readBoolAttribute(from: axWin, attribute: kAXMainAttribute as CFString) == true)
                     || (mainAXWindow != nil && CFEqual(axWin, mainAXWindow))
                 let isAXFocused = (focusedAXWindow != nil && CFEqual(axWin, focusedAXWindow))
-                // 仅浏览器关键词规则需要读取窗口标题，整应用规则跳过无意义的跨进程标题查询
                 let title = needsWindowTitle
                     ? (readStringAttribute(from: axWin, attribute: kAXTitleAttribute as CFString) ?? "")
                     : ""
@@ -1532,7 +3386,6 @@ public final class WindowTracker {
                 )
             }
 
-            // 整应用模式主窗稳定记忆选举（主窗仅最小化而未关闭时绝不被副窗/设置窗夺权）
             let stableMainWindowID = candidates.isEmpty ? nil : resolveStableMainWindowID(
                 pid: pid,
                 candidates: candidates.map { ($0.windowID, $0.isAXMain, $0.isStandardWindow, $0.cgFrame.width * $0.cgFrame.height) },
@@ -1549,29 +3402,35 @@ public final class WindowTracker {
                     axWindow: candidate.axWindow,
                     rules: enabledRulesForApp
                 ) else {
+                    // 浏览器切回工作标签页后立即清掉该窗跨最小化记忆，防下次误复活
+                    if rememberedProtectedWindowMetaByID[candidate.windowID]?.triggerMode == .browserKeywords {
+                        rememberedProtectedWindowMetaByID.removeValue(forKey: candidate.windowID)
+                    }
                     continue
                 }
 
                 matchedWindowIDsForPID.insert(candidate.windowID)
                 let matchedRule = enabledRulesForApp.first { $0.id == matchResult.ruleID }
-                // 浏览器定向模式下每个命中的标准浏览器窗均视为主视图窗（支持副屏独立 X 窗设置中间阅读带）；
-                // 整应用模式严格采用稳定主窗口编号记忆
+                let triggerMode = matchedRule?.triggerMode ?? .wholeApp
                 let isMainWindow: Bool
-                if matchedRule?.triggerMode == .browserKeywords {
+                if triggerMode == .browserKeywords {
                     isMainWindow = candidate.isStandardWindow
                 } else {
                     isMainWindow = (candidate.windowID == stableMainWindowID)
-                    // 缓存整应用认证窗口元数据，确保最小化还原时快轨首帧 0ms 零 AX 复活盖罩
-                    rememberedWholeAppWindowMetaByID[candidate.windowID] = RememberedWholeAppWindowMeta(
-                        ownerPID: pid,
-                        bundleIdentifier: bundleID,
-                        appName: appName,
-                        isMainWindow: isMainWindow,
-                        isStandardWindow: candidate.isStandardWindow,
-                        matchedRuleID: matchResult.ruleID,
-                        matchedRuleName: matchResult.ruleName
-                    )
                 }
+
+                // 整应用与浏览器定向双模式均持久化已认证窗口记忆（含正常尺寸基线），支撑后续最小化零等待首帧复活与门控校验
+                rememberedProtectedWindowMetaByID[candidate.windowID] = RememberedProtectedWindowMeta(
+                    ownerPID: pid,
+                    bundleIdentifier: bundleID,
+                    appName: appName,
+                    isMainWindow: isMainWindow,
+                    isStandardWindow: candidate.isStandardWindow,
+                    triggerMode: triggerMode,
+                    matchedRuleID: matchResult.ruleID,
+                    matchedRuleName: matchResult.ruleName,
+                    lastKnownNormalSize: candidate.cgFrame.size
+                )
 
                 let appKitFrame = OcclusionCalculator.cgRectToAppKit(candidate.cgFrame, primaryHeight: primaryHeight)
                 let screenLabel = OcclusionCalculator.screenLabel(for: appKitFrame)
@@ -1609,18 +3468,69 @@ public final class WindowTracker {
                 )
             }
 
-            // 仅当该进程 AX 窗口树已就绪（非冷启动空树），将本轮已检阅且未盖罩的在屏窗口（如 Chrome 普通工作标签窗、透明辅助窗）登记为已知未命中，
-            // 彻底杜绝脉冲期快轨把已知未命中老窗反复当成新窗口疯狂重查；窗口离屏后自动移出，不影响最小化还原秒捕
+            // 兜底检查：若某处于最小化门控的在屏窗口尚未出现在 AX 窗口列表里，仍在全量轨同步推进其门控状态并续期唤醒
+            var gateReleasedWindowIDsForPID = Set<CGWindowID>()
+            let reduceMotionForFallback = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            for entry in pidCGWindows where !aliveAXWindowIDs.contains(entry.windowID)
+                && !gateSuppressedWindowIDsForPID.contains(entry.windowID)
+                && pendingMinimizingWindows[entry.windowID] == nil
+                && entry.cgBounds.width >= Self.minimumWindowDimension
+                && entry.cgBounds.height >= Self.minimumWindowDimension
+                && minimizeRestoreGate.isMinimized(entry.windowID) {
+                switch minimizeRestoreGate.evaluateOnScreen(
+                    windowID: entry.windowID,
+                    currentSize: entry.cgBounds.size,
+                    reduceMotion: reduceMotionForFallback,
+                    now: now
+                ) {
+                case .suppress(let remainingSeconds, let isFirstDetection):
+                    gateSuppressedWindowIDsForPID.insert(entry.windowID)
+                    hasSuppressedMinimizeRestore = true
+                    minSuppressRemainingSeconds = min(minSuppressRemainingSeconds, remainingSeconds)
+                    if isFirstDetection {
+                        AppLogger.tracker.info(
+                            "检测到最小化窗口开始还原(未就绪AX补兜底)，启动动画门控: windowID=\(entry.windowID, privacy: .public), waitMs=\(Int(remainingSeconds * 1000), privacy: .public), size=\(Int(entry.cgBounds.width), privacy: .public)x\(Int(entry.cgBounds.height), privacy: .public)"
+                        )
+                    }
+                case .allowWithSoftFade, .allowWithoutSoftFade:
+                    gateReleasedWindowIDsForPID.insert(entry.windowID)
+                    hasSuppressedMinimizeRestore = true
+                    minSuppressRemainingSeconds = min(minSuppressRemainingSeconds, 0.016)
+                case .notTracked:
+                    break
+                }
+            }
+
             if !axWindows.isEmpty {
                 for entry in pidCGWindows where !matchedWindowIDsForPID.contains(entry.windowID)
                     && !deferredUnreadyWindowIDs.contains(entry.windowID)
-                    && pendingMinimizingWindows[entry.windowID] == nil {
+                    && !gateSuppressedWindowIDsForPID.contains(entry.windowID)
+                    && !gateReleasedWindowIDsForPID.contains(entry.windowID)
+                    && pendingMinimizingWindows[entry.windowID] == nil
+                    && !minimizeRestoreGate.isMinimized(entry.windowID) {
                     nextInspectedUnmatchedIDs.insert(entry.windowID)
+                }
+
+                // 清理该进程已彻底关闭（既不在 AX 活窗、也不在屏、也不在最小化门控里）的过期窗口记忆
+                if Self.axGetWindowSymbol != nil {
+                    let staleMetaIDs = rememberedProtectedWindowMetaByID.compactMap { wid, meta -> CGWindowID? in
+                        guard meta.ownerPID == pid else { return nil }
+                        guard !aliveAXWindowIDs.contains(wid),
+                              onScreenByWindowID[wid] == nil,
+                              pendingMinimizingWindows[wid] == nil,
+                              !minimizeRestoreGate.isMinimized(wid) else {
+                            return nil
+                        }
+                        return wid
+                    }
+                    for staleID in staleMetaIDs {
+                        rememberedProtectedWindowMetaByID.removeValue(forKey: staleID)
+                        cachedMinimizeButtonOffsetByWindowID.removeValue(forKey: staleID)
+                    }
                 }
             }
         }
 
-        // 按窗口编号稳定排序，避免列表顺序抖动导致界面闪烁
         results.sort { lhs, rhs in
             if lhs.bundleIdentifier != rhs.bundleIdentifier {
                 return lhs.bundleIdentifier < rhs.bundleIdentifier
@@ -1632,18 +3542,30 @@ public final class WindowTracker {
         }
 
         ruleMatcher.pruneCache(keeping: activeOnScreenIDs)
-        // 清理已离屏窗口的资格缓存与已检阅未命中缓存
         let onScreenIDSet = Set(onScreenByWindowID.keys)
         inspectedUnmatchedOnScreenWindowIDs = nextInspectedUnmatchedIDs.intersection(onScreenIDSet)
         if !verifiedWindowKindByID.isEmpty {
             verifiedWindowKindByID = verifiedWindowKindByID.filter { onScreenIDSet.contains($0.key) }
         }
+        if !activePredictedFramesByWindowID.isEmpty {
+            let liveIDs = Set(results.map(\.windowID))
+            activePredictedFramesByWindowID = activePredictedFramesByWindowID.filter { liveIDs.contains($0.key) }
+        }
+
         publishSnapshots(results)
+        maintainMinimizeRestoreKeepAlive(
+            hasSuppressed: hasSuppressedMinimizeRestore,
+            minRemainingSeconds: minSuppressRemainingSeconds,
+            now: now
+        )
     }
 
-    private func publishSnapshots(_ next: [TrackedWindowInfo]) {
-        guard next != trackedWindows else { return }
-        trackedWindows = next
+    private func publishSnapshots(_ next: [TrackedWindowInfo], forceNotify: Bool = false) {
+        let changed = (next != trackedWindows)
+        guard changed || forceNotify else { return }
+        if changed {
+            trackedWindows = next
+        }
         onWindowsUpdated?(next)
 
         // 仅在命中窗口集合或规则切换时记录摘要日志，杜绝移动坐标时刷屏
@@ -1664,18 +3586,15 @@ public final class WindowTracker {
         candidates: [(windowID: CGWindowID, isAXMain: Bool, isStandard: Bool, area: CGFloat)],
         aliveWindowIDs: Set<CGWindowID>
     ) -> CGWindowID? {
-        // 1. 原主窗依然在屏，直接沿用，不受临时弹出的大图预览窗干扰
         if let existingID = rememberedMainWindowIDByPID[pid] {
             if candidates.contains(where: { $0.windowID == existingID }) {
                 return existingID
             }
-            // 2. 原主窗只是暂时最小化或切去另一桌面空间（仍在进程存活窗口表中），保留主窗记忆不让在屏副窗/设置窗夺权
             if aliveWindowIDs.contains(existingID) {
                 return existingID
             }
         }
 
-        // 3. 原主窗已销毁或首次见到该应用：仅在标准业务窗内优先选举，避免纯对话框/设置窗被封为主窗
         let standardCandidates = candidates.filter(\.isStandard)
         let pool = standardCandidates.isEmpty ? candidates : standardCandidates
         let elected = pool.max { lhs, rhs in
@@ -1700,7 +3619,6 @@ public final class WindowTracker {
         pidCGWindows: [SystemWindowEntry],
         alreadyClaimed: Set<CGWindowID>
     ) -> CGWindowID? {
-        // 优先通过动态解析的 _AXUIElementGetWindow 精确获取窗口编号
         if let fn = Self.axGetWindowSymbol {
             var wid: CGWindowID = 0
             if fn(axWindow, &wid) == .success, wid != 0 {
@@ -1708,7 +3626,6 @@ public final class WindowTracker {
             }
         }
 
-        // 公开兜底：按同进程未认领窗口的几何中心与宽高距离最小匹配
         guard let axFrame else { return nil }
         var bestID: CGWindowID?
         var bestScore = CGFloat.greatestFiniteMagnitude

@@ -17,7 +17,18 @@ private final class PrivacyOverlayPanel: NSPanel {
 /// 负责薄夹层层级对齐、完全被挡自动隐身、平滑过渡动画，以及清晰区编辑态的键鼠隔离治理
 @MainActor
 public final class OverlayWindowController {
-    public let targetWindowID: CGWindowID
+    /// 单帧应用结果：供对象池区分“首次显身重排”与“发生视觉/几何提交需立刻冲刷事务”
+    public struct ApplyResult: Equatable {
+        public let becameVisible: Bool
+        public let didMutate: Bool
+
+        public init(becameVisible: Bool, didMutate: Bool) {
+            self.becameVisible = becameVisible
+            self.didMutate = didMutate
+        }
+    }
+
+    public private(set) var targetWindowID: CGWindowID
 
     private let panel: PrivacyOverlayPanel
     private let rootContainerView: NSView
@@ -28,12 +39,20 @@ public final class OverlayWindowController {
     private var isInteractiveEditing = false
     private var lastAppliedLevel: Int?
     private var isInPhysicalSandwich = false
+    private var targetPanelAlphaGoal: CGFloat = 1.0
+    private var alphaAnimationGeneration: UInt64 = 0
+    private var panelAlphaAnimationDeadline: CFTimeInterval = 0
+    private var isActiveAlphaAnimationBossLock = false
     private var resignKeyObserver: NSObjectProtocol?
     private var localKeyMonitor: Any?
     private var onEditorResignKey: (() -> Void)?
 
     /// 当前遮罩面板的系统窗口编号（用于多遮罩相对排序）
     public var overlayWindowNumber: Int { panel.windowNumber }
+    /// 当前是否处于与目标窗同层的物理真夹层态
+    public var isInPhysicalSandwichState: Bool { isInPhysicalSandwich }
+    /// 当前面板是否处于上屏可见态
+    public var isCurrentlyVisibleState: Bool { isCurrentlyVisible }
 
     public init(targetWindowID: CGWindowID, initialFrame: CGRect) {
         self.targetWindowID = targetWindowID
@@ -75,18 +94,24 @@ public final class OverlayWindowController {
         self.canvasView = canvas
     }
 
-    /// 同步最新单窗渲染快照；返回值表示本帧是否刚从隐藏态重新显身上屏（供对象池重排同层多遮罩叠放序）
+    /// 同步最新单窗渲染快照；返回本帧是否新上屏及是否产生实际视觉/几何变更
     @discardableResult
-    public func apply(snapshot: OverlayRenderSnapshot, needsSandwichReorder: Bool = false) -> Bool {
+    public func apply(snapshot: OverlayRenderSnapshot, needsSandwichReorder: Bool = false) -> ApplyResult {
         let shouldHide = snapshot.phase == .hidden
             || snapshot.frame.width < 1
             || snapshot.frame.height < 1
-            || (!isInteractiveEditing && Self.isFullyOccluded(snapshot: snapshot))
+            || (!isInteractiveEditing && OcclusionCalculator.isFullyOccluded(
+                frameAppKit: snapshot.frame,
+                occlusions: snapshot.occlusions
+            ))
 
         if shouldHide {
-            hideIfNeeded()
-            return false
+            let didHide = hideIfNeeded()
+            return ApplyResult(becameVisible: false, didMutate: didHide)
         }
+
+        var didMutate = false
+        let wasVisible = isCurrentlyVisible
 
         // 1. 动态双层对齐：
         //    - 物理真夹层态（失焦或上方有同层工作窗）：与目标窗同层（level = targetLayer）并紧贴锚定于目标窗正上方，上层工作窗自然压在遮罩之上（0ms 免挖洞）
@@ -105,37 +130,44 @@ public final class OverlayWindowController {
         if levelChanged {
             panel.level = NSWindow.Level(rawValue: desiredLevelRaw)
             lastAppliedLevel = desiredLevelRaw
+            didMutate = true
         }
         isInPhysicalSandwich = wantsSandwich
 
-        // 2. 几何位置与尺寸极速对齐：纯平移走零重绘原点位移，缩放当帧禁用隐式动画并同步提交绘制
-        let sameSize = abs(panel.frame.width - snapshot.frame.width) < 0.5
-            && abs(panel.frame.height - snapshot.frame.height) < 0.5
-        let sameOrigin = abs(panel.frame.origin.x - snapshot.frame.origin.x) < 0.5
-            && abs(panel.frame.origin.y - snapshot.frame.origin.y) < 0.5
+        // 2. 几何位置与尺寸极速对齐（收紧至 0.25pt 亚像素精度，消除 Retina 屏 1px 边缘微缝）
+        let sameSize = abs(panel.frame.width - snapshot.frame.width) < 0.25
+            && abs(panel.frame.height - snapshot.frame.height) < 0.25
+        let sameOrigin = abs(panel.frame.origin.x - snapshot.frame.origin.x) < 0.25
+            && abs(panel.frame.origin.y - snapshot.frame.origin.y) < 0.25
 
         var didResize = false
         if sameSize {
             if !sameOrigin {
                 panel.setFrameOrigin(snapshot.frame.origin)
+                didMutate = true
             }
         } else {
             didResize = true
+            didMutate = true
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             panel.setFrame(snapshot.frame, display: false)
+            rootContainerView.layoutSubtreeIfNeeded()
             CATransaction.commit()
         }
 
-        // 3. 非编辑态下更新底层毛玻璃与上层中性深黑压暗画布（缩放帧当帧同步刷出，消除尺寸滞后一拍）
+        // 3. 非编辑态下更新底层毛玻璃与上层中性深黑压暗画布（缩放帧与首显帧同步刷出，消除尺寸滞后一拍）
         if !isInteractiveEditing {
-            canvasView.apply(snapshot: snapshot)
-            if didResize {
-                panel.displayIfNeeded()
+            let canvasMutated = canvasView.apply(snapshot: snapshot)
+            if canvasMutated {
+                didMutate = true
+            }
+            if !wasVisible || didResize {
+                canvasView.flushDisplayIfNeeded()
             }
         }
 
-        // 4. 控制窗口显隐、物理夹层锚定与透视平滑过渡
+        // 4. 控制窗口显隐、物理夹层锚定与防打断平滑过渡
         let targetPanelAlpha: CGFloat = (!isInteractiveEditing && snapshot.phase == .peeking) ? 0.0 : 1.0
         let duration = isInteractiveEditing ? 0 : snapshot.transitionDuration
         var becameVisible = false
@@ -152,34 +184,55 @@ public final class OverlayWindowController {
         if !isCurrentlyVisible {
             isCurrentlyVisible = true
             becameVisible = true
+            didMutate = true
+            let now = CACurrentMediaTime()
             if duration > 0 && targetPanelAlpha > 0 {
+                let effectiveDuration = (snapshot.phase == .bossLocked) ? min(duration, 0.04) : duration
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    panel.animator().alphaValue = 0
+                }
                 panel.alphaValue = 0
                 orderPanelIntoPosition()
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = duration
-                    panel.animator().alphaValue = targetPanelAlpha
-                }
+                applyPanelAlpha(
+                    targetPanelAlpha,
+                    duration: effectiveDuration,
+                    isBossLock: snapshot.phase == .bossLocked,
+                    now: now
+                )
             } else {
-                panel.alphaValue = targetPanelAlpha
+                applyPanelAlpha(targetPanelAlpha, duration: 0, isBossLock: false, now: now)
                 orderPanelIntoPosition()
             }
         } else {
             if levelChanged || (wantsSandwich && needsSandwichReorder) {
                 orderPanelIntoPosition()
+                didMutate = true
             }
-            if abs(panel.alphaValue - targetPanelAlpha) > 0.01 {
-                if duration > 0 {
-                    NSAnimationContext.runAnimationGroup { context in
-                        context.duration = duration
-                        panel.animator().alphaValue = targetPanelAlpha
-                    }
-                } else {
-                    panel.alphaValue = targetPanelAlpha
-                }
+            let now = CACurrentMediaTime()
+            let alphaGoalChanged = abs(targetPanelAlpha - targetPanelAlphaGoal) > 0.01
+            let inActiveFadeToSameGoal = !alphaGoalChanged && now < panelAlphaAnimationDeadline
+            // 最小化 90ms 柔滑淡入中途紧急按下老板键时，立即抢占覆盖慢速淡入防止隐私短时半透明暴露
+            let bossLockPreemptsFade = (snapshot.phase == .bossLocked)
+                && inActiveFadeToSameGoal
+                && !isActiveAlphaAnimationBossLock
+            let needsAlphaUpdate = alphaGoalChanged
+                || bossLockPreemptsFade
+                || (!inActiveFadeToSameGoal && abs(panel.alphaValue - targetPanelAlpha) > 0.01)
+
+            if needsAlphaUpdate {
+                didMutate = true
+                let effectiveDuration = (snapshot.phase == .bossLocked) ? min(duration, 0.04) : duration
+                applyPanelAlpha(
+                    targetPanelAlpha,
+                    duration: effectiveDuration,
+                    isBossLock: snapshot.phase == .bossLocked,
+                    now: now
+                )
             }
         }
 
-        return becameVisible
+        return ApplyResult(becameVisible: becameVisible, didMutate: didMutate)
     }
 
     /// 按下左键命中失焦受保护窗的 0ms 预抬升：抢在系统提拔目标窗之前将遮罩抬高 1 级，消灭点击唤醒瞬间的单帧闪白
@@ -210,7 +263,7 @@ public final class OverlayWindowController {
     public func applyFastOrigin(_ origin: CGPoint) -> Bool {
         guard isCurrentlyVisible, !isInteractiveEditing else { return false }
         let current = panel.frame.origin
-        guard abs(current.x - origin.x) >= 0.5 || abs(current.y - origin.y) >= 0.5 else {
+        guard abs(current.x - origin.x) >= 0.25 || abs(current.y - origin.y) >= 0.25 else {
             return false
         }
         panel.setFrameOrigin(origin)
@@ -224,11 +277,81 @@ public final class OverlayWindowController {
         }
     }
 
-    /// 临时隐藏遮罩（总开关关闭或目标窗口被 100% 压盖时调用）
-    public func hideIfNeeded() {
-        guard isCurrentlyVisible else { return }
+    /// 临时隐藏遮罩（总开关关闭或目标窗口被 100% 压盖时调用）；返回是否实际隐藏了面板
+    @discardableResult
+    public func hideIfNeeded() -> Bool {
+        guard isCurrentlyVisible else { return false }
         isCurrentlyVisible = false
+        targetPanelAlphaGoal = 1.0
+        alphaAnimationGeneration &+= 1
+        panelAlphaAnimationDeadline = 0
+        isActiveAlphaAnimationBossLock = false
         panel.orderOut(nil)
+        return true
+    }
+
+    /// 停泊至对象池热备队列：离屏隐藏并取消挂起动画，保留同窗毛玻璃蒙版供瞬时复用
+    public func parkForWarmStandby() {
+        detachEditorView()
+        isCurrentlyVisible = false
+        isInPhysicalSandwich = false
+        lastAppliedLevel = nil
+        targetPanelAlphaGoal = 1.0
+        alphaAnimationGeneration &+= 1
+        panelAlphaAnimationDeadline = 0
+        isActiveAlphaAnimationBossLock = false
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().alphaValue = 1.0
+        }
+        panel.alphaValue = 1.0
+        panel.orderOut(nil)
+        canvasView.prepareForSameWindowReuse()
+    }
+
+    /// 热备空闲超期时释放大尺寸双缓冲上下文，降低内存占用
+    public func releaseIdleBuffersIfNeeded() {
+        canvasView.releaseIdleBuffers()
+    }
+
+    /// 从热备池取出复用：同窗保留蒙版零重建复用，异窗彻底重置画布杜绝残影
+    public func prepareForReuse(targetWindowID: CGWindowID, initialFrame: CGRect) {
+        let isSameWindow = (self.targetWindowID == targetWindowID)
+        detachEditorView()
+        self.targetWindowID = targetWindowID
+        isCurrentlyVisible = false
+        isInPhysicalSandwich = false
+        lastAppliedLevel = nil
+        targetPanelAlphaGoal = 1.0
+        alphaAnimationGeneration &+= 1
+        panelAlphaAnimationDeadline = 0
+        isActiveAlphaAnimationBossLock = false
+        panel.allowsKeyFocus = false
+        panel.ignoresMouseEvents = true
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().alphaValue = 1.0
+        }
+        panel.alphaValue = 1.0
+
+        if isSameWindow {
+            canvasView.prepareForSameWindowReuse()
+            if !Self.framesApproximatelyEqual(panel.frame, initialFrame) {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                panel.setFrame(initialFrame, display: false)
+                rootContainerView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+            }
+        } else {
+            canvasView.resetForReuse()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(initialFrame, display: false)
+            rootContainerView.needsLayout = true
+            rootContainerView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+        }
     }
 
     /// 调整本遮罩相对于另一块受保护窗口遮罩的前后叠放次序
@@ -330,48 +453,64 @@ public final class OverlayWindowController {
     public func closeAndCleanup() {
         detachEditorView()
         isCurrentlyVisible = false
+        isInPhysicalSandwich = false
+        lastAppliedLevel = nil
+        targetPanelAlphaGoal = 1.0
+        alphaAnimationGeneration &+= 1
+        panelAlphaAnimationDeadline = 0
+        isActiveAlphaAnimationBossLock = false
         panel.orderOut(nil)
         panel.close()
     }
 
-    // MARK: - 几何辅助判定
+    // MARK: - 面板透明度过渡与几何辅助
+
+    private func applyPanelAlpha(
+        _ targetAlpha: CGFloat,
+        duration: TimeInterval,
+        isBossLock: Bool,
+        now: CFTimeInterval
+    ) {
+        targetPanelAlphaGoal = targetAlpha
+        alphaAnimationGeneration &+= 1
+        let expectedGen = alphaAnimationGeneration
+
+        if duration > 0 {
+            panelAlphaAnimationDeadline = now + duration + 0.03
+            isActiveAlphaAnimationBossLock = isBossLock
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = duration
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                panel.animator().alphaValue = targetAlpha
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.isCurrentlyVisible,
+                          self.alphaAnimationGeneration == expectedGen else {
+                        return
+                    }
+                    self.panelAlphaAnimationDeadline = 0
+                    self.isActiveAlphaAnimationBossLock = false
+                    if abs(self.panel.alphaValue - targetAlpha) > 0.005 {
+                        self.panel.alphaValue = targetAlpha
+                    }
+                }
+            })
+        } else {
+            panelAlphaAnimationDeadline = 0
+            isActiveAlphaAnimationBossLock = false
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = targetAlpha
+            }
+            panel.alphaValue = targetAlpha
+        }
+    }
 
     private static func framesApproximatelyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.origin.x - rhs.origin.x) < 0.5 &&
-        abs(lhs.origin.y - rhs.origin.y) < 0.5 &&
-        abs(lhs.width - rhs.width) < 0.5 &&
-        abs(lhs.height - rhs.height) < 0.5
-    }
-
-    /// 判断目标窗口在物理显示器内的实际可见部分是否已被前方实体窗口 100% 覆盖
-    /// 先裁剪掉超出屏幕边界的不可见部分（如窗口底边拖出显示器外），避免被全屏工作窗盖死后仍残留空透明遮罩
-    private static func isFullyOccluded(snapshot: OverlayRenderSnapshot) -> Bool {
-        guard !snapshot.occlusions.isEmpty else { return false }
-        let fullBounds = CGRect(origin: .zero, size: snapshot.frame.size)
-        let visibleLocalBounds = computeVisibleBoundsOnScreens(for: snapshot.frame) ?? fullBounds
-        guard visibleLocalBounds.width >= 1, visibleLocalBounds.height >= 1 else {
-            return true
-        }
-        return snapshot.occlusions.contains { region in
-            region.localFrame.insetBy(dx: -1.0, dy: -1.0).contains(visibleLocalBounds)
-        }
-    }
-
-    /// 计算目标窗口在所有物理显示器区域内的可见局部边界（AppKit 窗口局部坐标）
-    private static func computeVisibleBoundsOnScreens(for appKitFrame: CGRect) -> CGRect? {
-        var visibleGlobal = CGRect.null
-        for screen in NSScreen.screens {
-            let overlap = screen.frame.intersection(appKitFrame)
-            if !overlap.isNull && overlap.width >= 1 && overlap.height >= 1 {
-                visibleGlobal = visibleGlobal.isNull ? overlap : visibleGlobal.union(overlap)
-            }
-        }
-        guard !visibleGlobal.isNull else { return nil }
-        return CGRect(
-            x: visibleGlobal.minX - appKitFrame.minX,
-            y: visibleGlobal.minY - appKitFrame.minY,
-            width: visibleGlobal.width,
-            height: visibleGlobal.height
-        ).standardized
+        abs(lhs.origin.x - rhs.origin.x) < 0.25 &&
+        abs(lhs.origin.y - rhs.origin.y) < 0.25 &&
+        abs(lhs.width - rhs.width) < 0.25 &&
+        abs(lhs.height - rhs.height) < 0.25
     }
 }

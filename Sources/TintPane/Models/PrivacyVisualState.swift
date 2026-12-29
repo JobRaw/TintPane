@@ -42,6 +42,8 @@ public enum WindowPrivacyPhase: String, Sendable, Equatable {
 /// 单个遮罩窗口某一帧所需的完整不可变渲染快照
 public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
     public let targetWindowID: CGWindowID
+    /// 所属进程 PID（用于目标应用退出时精准回收热备池中的关联遮罩）
+    public let ownerPID: pid_t
     public let ruleID: UUID
     public let phase: WindowPrivacyPhase
 
@@ -87,6 +89,7 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
 
     public init(
         targetWindowID: CGWindowID,
+        ownerPID: pid_t = 0,
         ruleID: UUID,
         phase: WindowPrivacyPhase,
         frame: CGRect,
@@ -108,6 +111,7 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
         transitionDuration: TimeInterval = 0
     ) {
         self.targetWindowID = targetWindowID
+        self.ownerPID = ownerPID
         self.ruleID = ruleID
         self.phase = phase
         self.frame = frame

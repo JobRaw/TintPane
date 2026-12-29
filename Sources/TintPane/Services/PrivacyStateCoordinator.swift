@@ -100,6 +100,9 @@ public final class PrivacyStateCoordinator {
     private var preElevatedUntil: CFTimeInterval = 0
     @ObservationIgnored
     private var isStarted = false
+    /// 显式记录服务已停止，防止停止瞬间尚未取消的异步事件或回调重入创建遮罩
+    @ObservationIgnored
+    private var isStopped = false
 
     public init(
         configStore: ConfigStore,
@@ -121,6 +124,7 @@ public final class PrivacyStateCoordinator {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        isStopped = false
 
         let settings = configStore.globalSettings
         hotKeyService.start(
@@ -135,6 +139,7 @@ public final class PrivacyStateCoordinator {
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        isStopped = true
         clearHoverTimersAndState()
         foregroundMouseLeftSince.removeAll()
         lastPhaseByWindowID.removeAll()
@@ -154,8 +159,8 @@ public final class PrivacyStateCoordinator {
         isPreviewingUnfocusedShield = false
 
         hotKeyService.stop()
-        overlayPool.destroyAll()
         windowTracker.stop()
+        overlayPool.destroyAll()
         permissionMonitor.stopMonitoring()
     }
 
@@ -331,7 +336,7 @@ public final class PrivacyStateCoordinator {
                 if let self { rollbackDisabledRuleIfNeeded(self) }
                 return
             }
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             guard !self.isBossLocked,
                   self.configStore.globalSettings.isGlobalEnabled else {
                 rollbackDisabledRuleIfNeeded(self)
@@ -388,6 +393,28 @@ public final class PrivacyStateCoordinator {
             self?.overlayPool.activeOverlayWindowIDs ?? []
         }
 
+        windowTracker.overlaySandwichStateProvider = { [weak self] windowID in
+            guard let self,
+                  let state = self.overlayPool.sandwichState(for: windowID) else {
+                return nil
+            }
+            let expiredPreElevate = (self.preElevatedWindowID == windowID)
+                && (CACurrentMediaTime() >= self.preElevatedUntil)
+            return WindowTracker.OverlaySandwichState(
+                isInPhysicalSandwich: state.isInPhysicalSandwich,
+                overlayWindowNumber: state.overlayWindowNumber,
+                needsFullSync: expiredPreElevate
+            )
+        }
+
+        windowTracker.onDragSessionEnded = { [weak self] in
+            self?.handleDragSessionEnded()
+        }
+
+        windowTracker.onTargetProcessTerminated = { [weak self] pid in
+            self?.handleTargetProcessTerminated(pid: pid)
+        }
+
         windowTracker.onAccessibilityErrorDetected = { [weak self] in
             self?.permissionMonitor.refreshStatus()
         }
@@ -398,6 +425,7 @@ public final class PrivacyStateCoordinator {
 
         windowTracker.onFastOriginSync = { [weak self] fastFrames in
             guard let self,
+                  !self.isStopped,
                   self.permissionMonitor.isAccessibilityTrusted,
                   self.configStore.globalSettings.isGlobalEnabled else {
                 return
@@ -407,6 +435,7 @@ public final class PrivacyStateCoordinator {
 
         windowTracker.onWillFocusWindowByClick = { [weak self] windowID, targetLayer in
             guard let self,
+                  !self.isStopped,
                   self.permissionMonitor.isAccessibilityTrusted,
                   self.configStore.globalSettings.isGlobalEnabled,
                   !self.overlayPool.isEditingRegion else {
@@ -419,6 +448,7 @@ public final class PrivacyStateCoordinator {
 
         windowTracker.onWillFocusOtherAppByClick = { [weak self] in
             guard let self,
+                  !self.isStopped,
                   self.permissionMonitor.isAccessibilityTrusted,
                   self.configStore.globalSettings.isGlobalEnabled,
                   !self.overlayPool.isEditingRegion else {
@@ -485,10 +515,38 @@ public final class PrivacyStateCoordinator {
         hotKeyService.onIdleTick = { [weak self] _ in
             self?.handleIdleTick()
         }
+
+        hotKeyService.shouldSkipIdleSampling = { [weak self] in
+            self?.windowTracker.isLeftMouseDragging ?? false
+        }
     }
 
-    /// 每秒离座静置轻短路：所有受保护窗均已处于失焦全遮/老板锁且无需唤醒复原时直接跳过重算，降低后台空载唤醒开销
+    /// 目标应用进程退出时同步清理关联临时状态并彻底销毁热备池中该进程的残留遮罩
+    private func handleTargetProcessTerminated(pid: pid_t) {
+        if foregroundPIDBeforePopover == pid {
+            foregroundPIDBeforePopover = nil
+        }
+        let remainingIDs = Set(windowTracker.trackedWindows.map(\.windowID))
+        if let preID = preElevatedWindowID, !remainingIDs.contains(preID) {
+            preElevatedWindowID = nil
+            preElevatedUntil = 0
+        }
+        if let candID = hoverCandidateWindowID, !remainingIDs.contains(candID) {
+            hoverWakeTask?.cancel()
+            hoverWakeTask = nil
+            hoverCandidateWindowID = nil
+        }
+        if let awakeID = hoverAwakeWindowID, !remainingIDs.contains(awakeID) {
+            hoverLeaveTask?.cancel()
+            hoverLeaveTask = nil
+            hoverAwakeWindowID = nil
+        }
+        overlayPool.evictWarmStandbyOverlays(forOwnerPID: pid)
+    }
+
+    /// 每秒离座静置轻短路：拖拽期或所有受保护窗均已处于失焦全遮/老板锁且无需唤醒复原时直接跳过重算
     private func handleIdleTick() {
+        guard !isStopped, !windowTracker.isLeftMouseDragging else { return }
         let windows = windowTracker.trackedWindows
         guard !windows.isEmpty, !isBossLocked else { return }
         let needsRecompute = wasGloballyIdleTimedOut
@@ -532,6 +590,7 @@ public final class PrivacyStateCoordinator {
     // MARK: - 双屏悬停免点击唤醒状态机与快照仲裁
 
     private func handleWindowsOrMouseChanged() {
+        guard !isStopped else { return }
         let windows = windowTracker.trackedWindows
         let settings = configStore.globalSettings
         hotKeyService.setVisibleProtectedWindowPresence(
@@ -541,12 +600,25 @@ public final class PrivacyStateCoordinator {
             isBossLocked: isBossLocked
         )
 
-        updateHoverWakeState(windows: windows, mouseLocation: NSEvent.mouseLocation)
+        if !windowTracker.isLeftMouseDragging {
+            updateHoverWakeState(windows: windows, mouseLocation: NSEvent.mouseLocation)
+        }
         recomputeAndSyncOverlays()
     }
 
-    /// 鼠标移动专属轻路径：未开启聚光灯且未跨越窗口边界、非透视/静置唤醒时直接短路，避免高频重算遮罩
+    /// 左键拖拽结束后立刻补做一次当前光标位置评估，恢复悬停唤醒、聚光灯与鼠标移出计时
+    private func handleDragSessionEnded() {
+        guard !isStopped,
+              permissionMonitor.isAccessibilityTrusted,
+              configStore.globalSettings.isGlobalEnabled else {
+            return
+        }
+        handleMouseActivityChanged(mouseLocation: NSEvent.mouseLocation)
+    }
+
+    /// 鼠标移动专属轻路径：拖拽期与未开启聚光灯且未跨越窗口边界时直接短路，避免高频重算遮罩
     private func handleMouseActivityChanged(mouseLocation: CGPoint) {
+        guard !isStopped, !windowTracker.isLeftMouseDragging else { return }
         let windows = windowTracker.trackedWindows
         guard !windows.isEmpty else { return }
 
@@ -695,6 +767,7 @@ public final class PrivacyStateCoordinator {
 
     /// 汇总全部输入信号，按严格优先级计算单窗渲染快照并同步至对象池
     public func recomputeAndSyncOverlays() {
+        guard !isStopped else { return }
         guard permissionMonitor.isAccessibilityTrusted,
               configStore.globalSettings.isGlobalEnabled else {
             overlayPool.destroyAll()
@@ -709,14 +782,15 @@ public final class PrivacyStateCoordinator {
         let editingWindowID = overlayPool.editingWindowID
         let now = Date()
         let nowMono = CACurrentMediaTime()
+        let isLeftDragging = windowTracker.isLeftMouseDragging
         if preElevatedWindowID != nil && nowMono >= preElevatedUntil {
             preElevatedWindowID = nil
             preElevatedUntil = 0
         }
-        let idleSeconds = settings.autoShieldOnIdle
+        let idleSeconds = (!isLeftDragging && settings.autoShieldOnIdle)
             ? hotKeyService.sampleSystemIdleSeconds()
             : 0
-        let keyboardIdleSeconds = settings.autoShieldOnMouseLeave
+        let keyboardIdleSeconds = (!isLeftDragging && settings.autoShieldOnMouseLeave)
             ? hotKeyService.sampleKeyboardIdleSeconds()
             : .greatestFiniteMagnitude
 
@@ -742,7 +816,6 @@ public final class PrivacyStateCoordinator {
                 continue
             }
 
-            let localMousePoint = win.localPoint(from: mouseGlobal)
             let isMouseInVisibleArea = win.containsVisiblePoint(mouseGlobal)
             if win.isAppActive && isMouseInVisibleArea {
                 nextInsideActive.insert(win.windowID)
@@ -827,11 +900,20 @@ public final class PrivacyStateCoordinator {
             let phaseChanged = (previousPhase != nil && previousPhase != phase)
             let previousClearVisible = lastClearVisibleByWindowID[win.windowID]
             let clearVisibilityChanged = (previousClearVisible != nil && previousClearVisible != allowClearRegionThisFrame)
+            let restoreFadeDuration = windowTracker.consumePendingRestoreFadeDuration(for: win.windowID)
             if phaseChanged && phase == .unfocusedShielded && (isGloballyIdleTimedOut || win.isAppActive) {
                 let reason = isGloballyIdleTimedOut ? "全局键鼠静置超时" : "鼠标离开前台窗口超时"
                 AppLogger.overlay.info("触发自动强防窥(\(reason, privacy: .public)): windowID=\(win.windowID, privacy: .public)")
             }
             let transitionDuration: TimeInterval = {
+                if previousPhase == nil && restoreFadeDuration > 0 {
+                    switch phase {
+                    case .bossLocked, .peeking, .editingClearRegion:
+                        return 0
+                    default:
+                        return restoreFadeDuration
+                    }
+                }
                 if phaseChanged {
                     switch phase {
                     case .peeking:
@@ -856,17 +938,30 @@ public final class PrivacyStateCoordinator {
             // 其余失焦态与被压盖态一律沉入与目标窗同层的物理真夹层，由系统合成器原生裁切上层工作窗（0ms 零重绘免挖洞）
             let usesPhysicalSandwich = !(isPreElevated || (win.isAppActive && !hasSameLayerOccluder))
 
+            let renderFrame = windowTracker.activePredictedFramesByWindowID[win.windowID] ?? win.appKitFrame
+            let effectiveLocalMousePoint = CGPoint(
+                x: mouseGlobal.x - renderFrame.minX,
+                y: mouseGlobal.y - renderFrame.minY
+            )
+            // 遮挡矩形按窗口真实坐标计算，命中校验须使用实测局部坐标，避免预测偏移期遮挡判定错位
+            let realLocalMousePoint = win.localPoint(from: mouseGlobal)
+            let effectiveMouseInVisibleArea: Bool = {
+                guard renderFrame.contains(mouseGlobal) else { return false }
+                return !win.occlusions.contains { $0.localFrame.contains(realLocalMousePoint) }
+            }()
+
             nextPhases[win.windowID] = phase
             nextClearVisible[win.windowID] = allowClearRegionThisFrame
             snapshots.append(
                 buildSnapshot(
                     for: win,
+                    renderFrame: renderFrame,
                     rule: rule,
                     settings: settings,
                     phase: phase,
                     allowClearRegion: allowClearRegionThisFrame,
-                    localMousePoint: localMousePoint,
-                    isMouseInVisibleArea: isMouseInVisibleArea,
+                    localMousePoint: effectiveLocalMousePoint,
+                    isMouseInVisibleArea: effectiveMouseInVisibleArea,
                     usesPhysicalSandwich: usesPhysicalSandwich,
                     transitionDuration: transitionDuration
                 )
@@ -960,6 +1055,7 @@ public final class PrivacyStateCoordinator {
 
     private func buildSnapshot(
         for win: TrackedWindowInfo,
+        renderFrame: CGRect,
         rule: AppPrivacyRule,
         settings: GlobalSettings,
         phase: WindowPrivacyPhase,
@@ -974,9 +1070,10 @@ public final class PrivacyStateCoordinator {
             // 一键老板键：约 94% 极深磨砂黑 + 最强深色毛玻璃，彻底收起清晰区与聚光灯
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: .bossLocked,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0.94,
                 blurEnabled: true,
@@ -998,9 +1095,10 @@ public final class PrivacyStateCoordinator {
         case .editingClearRegion:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: .editingClearRegion,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,
@@ -1015,9 +1113,10 @@ public final class PrivacyStateCoordinator {
         case .peeking:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: .peeking,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,
@@ -1032,9 +1131,10 @@ public final class PrivacyStateCoordinator {
         case .unfocusedShielded:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: .unfocusedShielded,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: rule.unfocusedDimOpacity,
                 blurEnabled: rule.unfocusedBlurEnabled,
@@ -1059,7 +1159,7 @@ public final class PrivacyStateCoordinator {
             let clearCorner: Double
             let clearDim: Double
             if allowClearRegion, let anchor = rule.clearRegionAnchor {
-                clearRect = anchor.resolveRect(in: win.appKitFrame.size)
+                clearRect = anchor.resolveRect(in: renderFrame.size)
                 clearCorner = anchor.cornerRadius
                 clearDim = rule.clearRegionDimOpacity
             } else {
@@ -1071,9 +1171,10 @@ public final class PrivacyStateCoordinator {
             let spotlightOn = rule.spotlightEnabled && isMouseInVisibleArea
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: phase,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: rule.dimOpacity,
                 blurEnabled: rule.blurEnabled,
@@ -1095,9 +1196,10 @@ public final class PrivacyStateCoordinator {
         case .hidden:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
+                ownerPID: win.ownerPID,
                 ruleID: rule.id,
                 phase: .hidden,
-                frame: win.appKitFrame,
+                frame: renderFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,

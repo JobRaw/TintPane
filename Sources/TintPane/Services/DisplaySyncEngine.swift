@@ -28,6 +28,11 @@ public final class DisplaySyncEngine: NSObject {
     /// 当前是否处于动态生命周期脉冲窗口内
     public var isPulseActive: Bool { CACurrentMediaTime() < pulseDeadline }
 
+    /// 当前生命周期脉冲剩余时长（秒）
+    public var remainingPulseSeconds: CFTimeInterval {
+        max(0, pulseDeadline - CACurrentMediaTime())
+    }
+
     private var displayLink: CADisplayLink?
     private var isStarted = false
     private var isContinuousTracking = false
@@ -35,6 +40,8 @@ public final class DisplaySyncEngine: NSObject {
     private var lastLowPowerProbeTickTime: CFTimeInterval = 0
     private var hasPendingFullSync = false
     private var pulseDeadline: CFTimeInterval = 0
+    /// 标记下一脉冲帧优先走零跨进程快轨，避免动态事件首帧被同步触发的全量 AX 扫窗拖慢
+    private var prioritizeNextPulseFastFrame = false
     private var cooldownTask: Task<Void, Never>?
     private var screenParametersObserver: NSObjectProtocol?
     /// 拖拽与脉冲活跃期间的高优先级交互声明，防止后台进程被系统 App Nap / 定时合并降频
@@ -64,6 +71,7 @@ public final class DisplaySyncEngine: NSObject {
         lastLowPowerProbeTickTime = 0
         hasPendingFullSync = false
         pulseDeadline = 0
+        prioritizeNextPulseFastFrame = false
         cooldownTask?.cancel()
         cooldownTask = nil
         endHighPriorityActivityIfNeeded()
@@ -87,19 +95,22 @@ public final class DisplaySyncEngine: NSObject {
     }
 
     /// 触发一段限时按帧动态脉冲（用于窗口最小化/还原、切空间、快捷键移窗等短动画实时捕获）
-    public func triggerPulse(durationMs: Int) {
+    public func triggerPulse(durationMs: Int, prioritizeFastFirstFrame: Bool = true) {
         guard isStarted, durationMs > 0 else { return }
         let targetDeadline = CACurrentMediaTime() + Double(durationMs) / 1000.0
         if targetDeadline > pulseDeadline {
             pulseDeadline = targetDeadline
+        }
+        if prioritizeFastFirstFrame {
+            prioritizeNextPulseFastFrame = true
         }
         beginHighPriorityActivityIfNeeded()
         ensureDisplayLinkExists()
         displayLink?.isPaused = false
     }
 
-    /// 切换连续按帧追踪态（用于鼠标左键拖拽/缩放窗口期间满帧跟手，松手短暂收尾后触发全量校准并休眠）
-    public func setContinuousTracking(_ active: Bool) {
+    /// 切换连续按帧追踪态（用于鼠标左键拖拽/缩放窗口期间满帧跟手，松手短暂收尾后触发全量校准并休眠；immediately=true 时立刻结束）
+    public func setContinuousTracking(_ active: Bool, immediately: Bool = false) {
         guard isStarted else { return }
 
         if active {
@@ -108,14 +119,24 @@ public final class DisplaySyncEngine: NSObject {
             isDragLowPowerProbe = false
             lastLowPowerProbeTickTime = 0
             beginHighPriorityActivityIfNeeded()
+            ensureDisplayLinkExists()
             guard !isContinuousTracking else { return }
             isContinuousTracking = true
-            ensureDisplayLinkExists()
             displayLink?.isPaused = false
         } else {
-            guard isContinuousTracking else { return }
-            isDragLowPowerProbe = false
             cooldownTask?.cancel()
+            cooldownTask = nil
+            isDragLowPowerProbe = false
+            guard isContinuousTracking else { return }
+            if immediately {
+                isContinuousTracking = false
+                let keepRunning = hasPendingFullSync || (CACurrentMediaTime() < pulseDeadline)
+                if !keepRunning {
+                    displayLink?.isPaused = true
+                    endHighPriorityActivityIfNeeded()
+                }
+                return
+            }
             cooldownTask = Task { [weak self] in
                 do {
                     try await Task.sleep(for: .milliseconds(120))
@@ -219,22 +240,34 @@ public final class DisplaySyncEngine: NSObject {
         if !inPulse && pulseDeadline > 0 {
             // 脉冲自然结束时补跑一次全量收尾校验后彻底休眠
             pulseDeadline = 0
+            prioritizeNextPulseFastFrame = false
             hasPendingFullSync = true
         }
 
         let mode: TickMode?
         let consumeFullSync: Bool
         if isContinuousTracking {
-            if isDragLowPowerProbe && !hasPendingFullSync && (now - lastLowPowerProbeTickTime) < Self.lowPowerProbeInterval {
+            if isDragLowPowerProbe
+                && !hasPendingFullSync
+                && !prioritizeNextPulseFastFrame
+                && (now - lastLowPowerProbeTickTime) < Self.lowPowerProbeInterval {
                 return
             }
             if isDragLowPowerProbe {
                 lastLowPowerProbeTickTime = now
             }
+            if prioritizeNextPulseFastFrame {
+                prioritizeNextPulseFastFrame = false
+            }
             // 按住左键快轨期间绝不被全量跨进程 AX 抢占，把挂起标记交给追踪器自行在空闲或新窗出现时按需处理
             consumeFullSync = hasPendingFullSync
             hasPendingFullSync = false
             mode = .dragTracking
+        } else if inPulse && prioritizeNextPulseFastFrame {
+            // 动态脉冲首帧优先走零跨进程快轨，保留挂起的全量校验留待下一帧执行
+            prioritizeNextPulseFastFrame = false
+            consumeFullSync = false
+            mode = .lifecyclePulse
         } else if hasPendingFullSync {
             consumeFullSync = true
             hasPendingFullSync = false

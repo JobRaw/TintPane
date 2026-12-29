@@ -30,6 +30,9 @@ public final class HotKeyAndPeekService {
     public var onMouseActivity: ((CGPoint) -> Void)?
     @ObservationIgnored
     public var onIdleTick: ((Double) -> Void)?
+    /// 供协调器在左键高频拖拽窗口期间暂停每秒 9 次 HID 静置采样，避免抢占主线程帧预算
+    @ObservationIgnored
+    public var shouldSkipIdleSampling: (() -> Bool)?
 
     /// 停手超过该时长（秒）后自动平滑合拢“仅打字时显现”的清晰区
     public static let typingRevealHoldSeconds: Double = 4.0
@@ -732,6 +735,9 @@ public final class HotKeyAndPeekService {
                     break
                 }
                 guard let self, self.isStarted, self.hasVisibleProtectedWindows else { break }
+                if self.shouldSkipIdleSampling?() == true {
+                    continue
+                }
                 let idle = self.sampleSystemIdleSeconds(forceRefresh: true)
                 _ = self.sampleKeyboardIdleSeconds(forceRefresh: true)
                 self.onIdleTick?(idle)
