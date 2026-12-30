@@ -74,7 +74,7 @@ public final class WindowTracker {
     /// 最新一帧系统全部在屏窗口从前到后有序编号列表
     @ObservationIgnored
     public private(set) var latestFrontToBackWindowIDs: [CGWindowID] = []
-    /// 当前拖拽防漏扩边生效期间各窗口的四周护边像素量（固定 15pt，供全量重算帧保持同步不闪缩）
+    /// 当前拖拽防漏扩边生效期间各窗口的四周护边像素量（固定 30pt，供全量重算帧保持同步不闪缩）
     @ObservationIgnored
     public private(set) var activeDragExpansionsByWindowID: [CGWindowID: CGFloat] = [:]
     /// 系统即将休眠/熄屏（true）或唤醒/亮屏恢复（false）时触发
@@ -372,7 +372,7 @@ public final class WindowTracker {
         }
     }
 
-    // MARK: - 拖拽固定中档护边控制器（标题栏 0ms 预撑 15pt，按住全程恒定保持，松手才缩回）
+    // MARK: - 拖拽固定护边控制器（标题栏 0ms 预撑 30pt，按住全程恒定保持，松手才缩回）
 
     private struct DragEdgeExpansionController {
         struct AnchorState {
@@ -414,7 +414,7 @@ public final class WindowTracker {
             }
         }
 
-        /// 拖拽防漏四周固定护边宽度（pt，采用中档 15pt，全程不随速度变化免重绘画布）
+        /// 拖拽防漏四周固定护边宽度（pt，固定采用 30pt，全程不随速度变化免重绘画布）
         static let fixedEdgeExpansion: CGFloat = OverlayWindowController.maxDragEdgeExpansion
         /// 已命中按压目标时的平移确认实窗位移门槛（pt）
         static let translationConfirmThreshold: CGFloat = 0.5
@@ -551,7 +551,7 @@ public final class WindowTracker {
             return true
         }
 
-        /// 依据实时窗口坐标推进拖拽确认与防误触熔断状态，并返回当前固定护边宽度（0 或 15pt）
+        /// 依据实时窗口坐标推进拖拽确认与防误触熔断状态，并返回当前固定护边宽度（0 或 30pt）
         mutating func updateEdgeExpansion(
             windowID: CGWindowID,
             realAppKitFrame: CGRect,
@@ -1124,7 +1124,7 @@ public final class WindowTracker {
                         windowFrame: hitWindow?.appKitFrame,
                         mouseLocation: location
                     )
-                    // 命中标题栏拖动安全带时 0ms 立即预撑四周固定 15pt 护边（透明外框已常驻零重建），
+                    // 命中标题栏拖动安全带时 0ms 立即预撑四周固定 30pt 护边（透明外框已常驻零重建），
                     // 抢在窗口真正移动之前几十毫秒把护边画上屏，拖拽全程不再切档重绘
                     if let hitWindow {
                         let preArmExpansion = dragEdgeController.currentEdgeExpansion(for: hitWindow.windowID)
@@ -1927,7 +1927,7 @@ public final class WindowTracker {
     /// 零跨进程 AX IPC 几何快轨（单帧 < 1ms）：
     /// 1. 拖拽期直查底层 WindowServer 单窗实时坐标，结合上层遮挡与物理夹层拓扑校验；
     /// 2. 跨最小化还原的老整应用与浏览器窗口经动画门控放行后首帧零 AX 阻塞直接复活盖罩，再异步单窗复核；
-    /// 3. 纯平移拓扑校验通过后走零重算直通快道，搭配底层原子直移与四周固定 15pt 护边跟手
+    /// 3. 纯平移拓扑校验通过后走零重算直通快道，搭配底层原子直移与四周固定 30pt 护边跟手
     @discardableResult
     private func performFastGeometrySync(
         dragActive: Bool,

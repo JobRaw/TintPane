@@ -12,7 +12,7 @@ private final class PrivacyOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
 
-    /// 放行常驻 15pt 全透明安全垫外框贴近或跨越屏幕顶栏与多屏边界，防止系统强行把面板顶偏
+    /// 放行常驻 30pt 全透明安全垫外框贴近或跨越屏幕顶栏与多屏边界，防止系统强行把面板顶偏
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
@@ -33,8 +33,8 @@ public final class OverlayWindowController {
         }
     }
 
-    /// 拖拽防漏四周固定护边宽度与常驻透明安全垫边距（pt，固定采用中档 15pt，拖拽全程外框与画布锁死不变免重建）
-    public nonisolated static let maxDragEdgeExpansion: CGFloat = 15.0
+    /// 拖拽防漏四周固定护边宽度与常驻透明安全垫边距（pt，固定采用 30pt，拖拽全程外框与画布锁死不变免重建）
+    public nonisolated static let maxDragEdgeExpansion: CGFloat = 30.0
 
     public private(set) var targetWindowID: CGWindowID
 
@@ -65,7 +65,7 @@ public final class OverlayWindowController {
     public init(targetWindowID: CGWindowID, initialFrame: CGRect) {
         self.targetWindowID = targetWindowID
 
-        // 创建之初即常驻四周 15pt 全透明穿透外框显存，内部画布严格居中对齐应用原尺寸；
+        // 创建之初即常驻四周 30pt 全透明穿透外框显存，内部画布严格居中对齐应用原尺寸；
         // 任意位置起拖、三指拖移及松手归位全程零面板尺寸重建、零显存重分配
         let margin = Self.maxDragEdgeExpansion
         let bufferedPanelFrame = initialFrame.insetBy(dx: -margin, dy: -margin)

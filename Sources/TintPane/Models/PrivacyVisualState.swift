@@ -64,7 +64,7 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
 
     /// 本次视觉状态切换的动画时长（秒）；0 表示即时更新
     public let transitionDuration: TimeInterval
-    /// 拖拽防漏四周固定护边像素量（pt，0 表示紧贴原窗口，拖拽期间固定扩展 15pt）
+    /// 拖拽防漏四周固定护边像素量（pt，0 表示紧贴原窗口，拖拽期间固定扩展 30pt）
     public let edgeExpansion: CGFloat
 
     public var id: CGWindowID { targetWindowID }
