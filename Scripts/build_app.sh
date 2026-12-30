@@ -7,6 +7,7 @@ PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 BUILD_CONFIG="release"
 DO_INSTALL=false
+DO_DMG=false
 for arg in "$@"; do
     case "$arg" in
         --debug)
@@ -18,12 +19,16 @@ for arg in "$@"; do
         --install)
             DO_INSTALL=true
             ;;
+        --dmg)
+            DO_DMG=true
+            ;;
         -h|--help)
-            echo "用法: bash Scripts/build_app.sh [--debug|--release] [--install]"
+            echo "用法: bash Scripts/build_app.sh [--debug|--release] [--install] [--dmg]"
             echo "  --debug    使用 Debug 模式编译（适合开发快速验证）"
             echo "  --release  使用 Release 优化模式编译（默认）"
             echo "  --install  验签完成后自动停止旧进程、安装更新到 /Applications/TintPane.app 并启动"
-            echo "可选环境变量: CODESIGN_IDENTITY=\"证书名称\"（默认自动探测 \"TintPane Local Dev\" 或使用固定标识自签名）"
+            echo "  --dmg      生成用于 GitHub Release 分发的只读 .dmg 安装包并输出 SHA-256 校验值"
+            echo "可选环境变量: CODESIGN_IDENTITY=\"证书名称\"（普通构建默认自动探测 \"TintPane Local Dev\"；单独 --dmg 分发默认使用固定标识通用自签名）"
             exit 0
             ;;
         *)
@@ -242,23 +247,56 @@ iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
 
 echo "==> [4/4] 对 ${APP_NAME}.app 进行代码签名与校验..."
 SELECTED_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [[ -z "$SELECTED_IDENTITY" ]]; then
+# 仅打包对外分发的 .dmg 且未指定证书时，默认使用通用自签名，避免带入本机私有开发证书
+if [[ -z "$SELECTED_IDENTITY" && ( "$DO_DMG" == false || "$DO_INSTALL" == true ) ]]; then
     if security find-identity -v -p codesigning 2>/dev/null | grep -Fq "\"TintPane Local Dev\""; then
         SELECTED_IDENTITY="TintPane Local Dev"
     fi
 fi
 
-if [[ -n "$SELECTED_IDENTITY" ]]; then
-    echo "    使用本地证书签名: $SELECTED_IDENTITY"
+if [[ -n "$SELECTED_IDENTITY" && "$SELECTED_IDENTITY" != "-" ]]; then
+    echo "    使用指定证书签名: $SELECTED_IDENTITY"
     codesign --force --deep --sign "$SELECTED_IDENTITY" --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 else
-    echo "    未检测到本地开发证书，使用固定标识自签名 ($BUNDLE_ID)"
-    echo "    提示: 如需后续重复编译不重置系统“辅助功能”权限，可在“钥匙串访问”中创建名为 \"TintPane Local Dev\" 的代码签名证书。"
+    if [[ "$DO_DMG" == true && "$DO_INSTALL" == false ]]; then
+        echo "    公开分发打包模式，使用固定标识通用自签名 ($BUNDLE_ID)"
+    else
+        echo "    未检测到本地开发证书，使用固定标识自签名 ($BUNDLE_ID)"
+        echo "    提示: 如需后续重复编译不重置系统“辅助功能”权限，可在“钥匙串访问”中创建名为 \"TintPane Local Dev\" 的代码签名证书。"
+    fi
     codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 fi
 
 codesign --verify --deep --strict "$APP_BUNDLE"
 echo "构建完成: $APP_BUNDLE"
+
+if [[ "$DO_DMG" == true ]]; then
+    APP_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PROJECT_ROOT/Resources/Info.plist" 2>/dev/null || true)"
+    if [[ -z "$APP_VERSION" ]]; then
+        echo "错误: 未能从 Resources/Info.plist 读取版本号 CFBundleShortVersionString" >&2
+        exit 1
+    fi
+    ARCH="$(uname -m)"
+    DMG_PATH="$PROJECT_ROOT/build/${APP_NAME}-v${APP_VERSION}-${ARCH}.dmg"
+    DMG_STAGE="$TEMP_DIR/dmg-stage"
+
+    echo "==> 正在生成分发安装包 ${DMG_PATH}..."
+    rm -rf "$DMG_STAGE" "$DMG_PATH"
+    mkdir -p "$DMG_STAGE"
+    ditto "$APP_BUNDLE" "$DMG_STAGE/${APP_NAME}.app"
+    ln -s /Applications "$DMG_STAGE/Applications"
+
+    hdiutil create \
+        -volname "$APP_NAME" \
+        -srcfolder "$DMG_STAGE" \
+        -ov \
+        -format UDZO \
+        "$DMG_PATH" >/dev/null
+
+    DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+    echo "分发镜像构建完成: $DMG_PATH"
+    echo "SHA-256: $DMG_SHA256"
+fi
 
 if [[ "$DO_INSTALL" == true ]]; then
     INSTALL_TARGET="/Applications/${APP_NAME}.app"

@@ -60,12 +60,22 @@
 
 ![偏好设置 - 快捷键与权限](docs/images/ui-settings-shortcuts.jpg)
 
-## 运行与编译要求
+## 下载与安装
 
+### 方式一：直接下载安装包（推荐）
+
+前往 [GitHub Releases](https://github.com/JobRaw/TintPane/releases/latest) 下载最新的 `.dmg` 安装包（适用于 Apple Silicon / M 系列芯片，macOS 14.0 及以上），双击后将 **TintPane（私幕）** 拖入 **Applications（应用程序）** 文件夹即可。
+
+> **首次打开提示“无法验证开发者”或“已损坏”怎么办？**
+> 本软件为开源自签名版本，暂未购买苹果开发者账号公证，首次运行会被 macOS 安全机制拦截。拖入“应用程序”后，任选以下一种方式放行即可：
+> - **终端一行放行（推荐）**：打开“终端”执行 `xattr -cr /Applications/TintPane.app`，然后正常双击打开；
+> - **系统设置放行**：先双击一次触发弹窗并点“完成”，再打开 **系统设置 → 隐私与安全性** 滑到底部，点击 **“仍要打开”**。
+
+### 方式二：从源码编译与安装（开发者）
+
+运行与编译要求：
 - macOS 14.0 及以上（重点适配 macOS 26 大圆角与混合刷新率双 Retina 屏）
 - Apple Silicon / Swift 6 命令行工具链（仅需 Command Line Tools，**无需安装完整 Xcode**，零第三方外部依赖）
-
-## 一键编译、打包与安装
 
 ```bash
 # 仅编译并打包到项目目录 build/TintPane.app
@@ -73,7 +83,12 @@ bash Scripts/build_app.sh
 
 # 编译、验签并一键更新安装到 /Applications/TintPane.app 且自动启动
 bash Scripts/build_app.sh --install
+
+# 编译并生成用于分发上传的只读 .dmg 安装包（自动输出 SHA-256 校验值）
+bash Scripts/build_app.sh --dmg
 ```
+
+### 首次授权
 
 首次启动后，点击顶部菜单栏图标并按提示在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选“私幕”，授权后即刻自动生效，无需重启应用。
 
