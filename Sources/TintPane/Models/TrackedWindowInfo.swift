@@ -23,7 +23,6 @@ public struct TrackedWindowInfo: Sendable, Equatable, Identifiable {
     public let windowID: CGWindowID
     public let ownerPID: pid_t
     public let bundleIdentifier: String
-    public let appName: String
     /// 系统窗口层级（普通业务窗口通常为 0）
     public let layer: Int
     /// CoreGraphics 全局坐标（主基准屏左上角为原点，Y 轴向下）
@@ -36,10 +35,6 @@ public struct TrackedWindowInfo: Sendable, Equatable, Identifiable {
     public let isFocusedWindow: Bool
     /// 所属应用当前是否为系统前台激活应用
     public let isAppActive: Bool
-    /// 通过辅助功能读取的当前窗口标题（浏览器场景下实时对应激活标签页标题）
-    public let windowTitle: String
-    /// 浏览器按需浅层查询并缓存的当前页面网址
-    public let cachedURL: String?
     /// 命中的防窥规则唯一标识（浏览器未命中任何站点关键词时为 nil）
     public let matchedRuleID: UUID?
     /// 命中的防窥规则名称（便于验收展示与日志定位）
@@ -57,15 +52,12 @@ public struct TrackedWindowInfo: Sendable, Equatable, Identifiable {
         windowID: CGWindowID,
         ownerPID: pid_t,
         bundleIdentifier: String,
-        appName: String,
         layer: Int,
         cgFrame: CGRect,
         appKitFrame: CGRect,
         isMainWindow: Bool,
         isFocusedWindow: Bool,
         isAppActive: Bool,
-        windowTitle: String = "",
-        cachedURL: String? = nil,
         matchedRuleID: UUID? = nil,
         matchedRuleName: String? = nil,
         screenLabel: String = "主屏",
@@ -75,15 +67,12 @@ public struct TrackedWindowInfo: Sendable, Equatable, Identifiable {
         self.windowID = windowID
         self.ownerPID = ownerPID
         self.bundleIdentifier = bundleIdentifier
-        self.appName = appName
         self.layer = layer
         self.cgFrame = cgFrame
         self.appKitFrame = appKitFrame
         self.isMainWindow = isMainWindow
         self.isFocusedWindow = isFocusedWindow
         self.isAppActive = isAppActive
-        self.windowTitle = windowTitle
-        self.cachedURL = cachedURL
         self.matchedRuleID = matchedRuleID
         self.matchedRuleName = matchedRuleName
         self.screenLabel = screenLabel

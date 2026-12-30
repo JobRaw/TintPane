@@ -938,34 +938,21 @@ public final class PrivacyStateCoordinator {
             // 其余失焦态与被压盖态一律沉入与目标窗同层的物理真夹层，由系统合成器原生裁切上层工作窗（0ms 零重绘免挖洞）
             let usesPhysicalSandwich = !(isPreElevated || (win.isAppActive && !hasSameLayerOccluder))
 
-            let renderFrame = windowTracker.activePredictedFramesByWindowID[win.windowID] ?? win.appKitFrame
             let edgeExpansion = windowTracker.activeDragExpansionsByWindowID[win.windowID] ?? 0
-            let keepDragBuffer = windowTracker.isDragBufferActive(for: win.windowID)
-            let effectiveLocalMousePoint = CGPoint(
-                x: mouseGlobal.x - renderFrame.minX,
-                y: mouseGlobal.y - renderFrame.minY
-            )
-            // 遮挡矩形按窗口真实坐标计算，命中校验须使用实测局部坐标，避免预测偏移期遮挡判定错位
-            let realLocalMousePoint = win.localPoint(from: mouseGlobal)
-            let effectiveMouseInVisibleArea: Bool = {
-                guard renderFrame.contains(mouseGlobal) else { return false }
-                return !win.occlusions.contains { $0.localFrame.contains(realLocalMousePoint) }
-            }()
+            let localMousePoint = win.localPoint(from: mouseGlobal)
 
             nextPhases[win.windowID] = phase
             nextClearVisible[win.windowID] = allowClearRegionThisFrame
             snapshots.append(
                 buildSnapshot(
                     for: win,
-                    renderFrame: renderFrame,
                     edgeExpansion: edgeExpansion,
-                    keepDragBuffer: keepDragBuffer,
                     rule: rule,
                     settings: settings,
                     phase: phase,
                     allowClearRegion: allowClearRegionThisFrame,
-                    localMousePoint: effectiveLocalMousePoint,
-                    isMouseInVisibleArea: effectiveMouseInVisibleArea,
+                    localMousePoint: localMousePoint,
+                    isMouseInVisibleArea: isMouseInVisibleArea,
                     usesPhysicalSandwich: usesPhysicalSandwich,
                     transitionDuration: transitionDuration
                 )
@@ -1059,9 +1046,7 @@ public final class PrivacyStateCoordinator {
 
     private func buildSnapshot(
         for win: TrackedWindowInfo,
-        renderFrame: CGRect,
         edgeExpansion: CGFloat,
-        keepDragBuffer: Bool,
         rule: AppPrivacyRule,
         settings: GlobalSettings,
         phase: WindowPrivacyPhase,
@@ -1077,9 +1062,8 @@ public final class PrivacyStateCoordinator {
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: .bossLocked,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0.94,
                 blurEnabled: true,
@@ -1096,17 +1080,15 @@ public final class PrivacyStateCoordinator {
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
                 transitionDuration: transitionDuration,
-                edgeExpansion: edgeExpansion,
-                keepDragBuffer: keepDragBuffer
+                edgeExpansion: edgeExpansion
             )
 
         case .editingClearRegion:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: .editingClearRegion,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,
@@ -1122,9 +1104,8 @@ public final class PrivacyStateCoordinator {
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: .peeking,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,
@@ -1134,17 +1115,15 @@ public final class PrivacyStateCoordinator {
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
                 transitionDuration: transitionDuration,
-                edgeExpansion: edgeExpansion,
-                keepDragBuffer: keepDragBuffer
+                edgeExpansion: edgeExpansion
             )
 
         case .unfocusedShielded:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: .unfocusedShielded,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: rule.unfocusedDimOpacity,
                 blurEnabled: rule.unfocusedBlurEnabled,
@@ -1161,8 +1140,7 @@ public final class PrivacyStateCoordinator {
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
                 transitionDuration: transitionDuration,
-                edgeExpansion: edgeExpansion,
-                keepDragBuffer: keepDragBuffer
+                edgeExpansion: edgeExpansion
             )
 
         case .activeProtected, .hoverAwake:
@@ -1171,7 +1149,7 @@ public final class PrivacyStateCoordinator {
             let clearCorner: Double
             let clearDim: Double
             if allowClearRegion, let anchor = rule.clearRegionAnchor {
-                clearRect = anchor.resolveRect(in: renderFrame.size)
+                clearRect = anchor.resolveRect(in: win.appKitFrame.size)
                 clearCorner = anchor.cornerRadius
                 clearDim = rule.clearRegionDimOpacity
             } else {
@@ -1184,9 +1162,8 @@ public final class PrivacyStateCoordinator {
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: phase,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: rule.dimOpacity,
                 blurEnabled: rule.blurEnabled,
@@ -1203,17 +1180,15 @@ public final class PrivacyStateCoordinator {
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
                 transitionDuration: transitionDuration,
-                edgeExpansion: edgeExpansion,
-                keepDragBuffer: keepDragBuffer
+                edgeExpansion: edgeExpansion
             )
 
         case .hidden:
             return OverlayRenderSnapshot(
                 targetWindowID: win.windowID,
                 ownerPID: win.ownerPID,
-                ruleID: rule.id,
                 phase: .hidden,
-                frame: renderFrame,
+                frame: win.appKitFrame,
                 windowLevel: win.layer,
                 dimOpacity: 0,
                 blurEnabled: false,

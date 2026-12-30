@@ -6,19 +6,10 @@ import Foundation
 public struct RuleMatchResult: Sendable, Equatable {
     public let ruleID: UUID
     public let ruleName: String
-    public let matchedKeyword: String?
-    public let resolvedURL: String?
 
-    public init(
-        ruleID: UUID,
-        ruleName: String,
-        matchedKeyword: String? = nil,
-        resolvedURL: String? = nil
-    ) {
+    public init(ruleID: UUID, ruleName: String) {
         self.ruleID = ruleID
         self.ruleName = ruleName
-        self.matchedKeyword = matchedKeyword
-        self.resolvedURL = resolvedURL
     }
 }
 
@@ -53,12 +44,7 @@ public final class BrowserRuleMatcher {
         for rule in candidates {
             switch rule.triggerMode {
             case .wholeApp:
-                return RuleMatchResult(
-                    ruleID: rule.id,
-                    ruleName: rule.displayName,
-                    matchedKeyword: nil,
-                    resolvedURL: nil
-                )
+                return RuleMatchResult(ruleID: rule.id, ruleName: rule.displayName)
 
             case .browserKeywords:
                 guard !rule.urlOrTitleKeywords.isEmpty else { continue }
@@ -66,14 +52,8 @@ public final class BrowserRuleMatcher {
                 // 第一优先级（零开销）：直接匹配窗口标题（实时对应浏览器当前激活标签页标题）
                 if !normalizedTitle.isEmpty {
                     for keyword in rule.urlOrTitleKeywords {
-                        let lowerKeyword = keyword.lowercased()
-                        if normalizedTitle.contains(lowerKeyword) {
-                            return RuleMatchResult(
-                                ruleID: rule.id,
-                                ruleName: rule.displayName,
-                                matchedKeyword: keyword,
-                                resolvedURL: nil
-                            )
+                        if normalizedTitle.contains(keyword.lowercased()) {
+                            return RuleMatchResult(ruleID: rule.id, ruleName: rule.displayName)
                         }
                     }
                 }
@@ -94,12 +74,7 @@ public final class BrowserRuleMatcher {
                 if let urlString = resolvedURL?.lowercased(), !urlString.isEmpty {
                     for keyword in domainKeywords {
                         if urlString.contains(keyword.lowercased()) {
-                            return RuleMatchResult(
-                                ruleID: rule.id,
-                                ruleName: rule.displayName,
-                                matchedKeyword: keyword,
-                                resolvedURL: resolvedURL
-                            )
+                            return RuleMatchResult(ruleID: rule.id, ruleName: rule.displayName)
                         }
                     }
                 }

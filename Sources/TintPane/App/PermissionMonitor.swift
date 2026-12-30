@@ -9,12 +9,13 @@ import Observation
 @Observable
 public final class PermissionMonitor {
     public private(set) var isAccessibilityTrusted: Bool = false
-    public private(set) var hasCheckedOnce: Bool = false
 
     /// 授权状态发生实际切换时触发（供窗口追踪引擎自动启停）
     @ObservationIgnored
     public var onTrustStateChanged: ((Bool) -> Void)?
 
+    @ObservationIgnored
+    private var hasCheckedOnce: Bool = false
     @ObservationIgnored
     private var pollingTask: Task<Void, Never>?
 

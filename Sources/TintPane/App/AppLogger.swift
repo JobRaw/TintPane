@@ -8,7 +8,6 @@ public enum AppLogger {
     public static let permission = Logger(subsystem: subsystem, category: "permission")
     public static let config = Logger(subsystem: subsystem, category: "config")
     public static let tracker = Logger(subsystem: subsystem, category: "tracker")
-    public static let matcher = Logger(subsystem: subsystem, category: "matcher")
     public static let overlay = Logger(subsystem: subsystem, category: "overlay")
     public static let hotkey = Logger(subsystem: subsystem, category: "hotkey")
 }

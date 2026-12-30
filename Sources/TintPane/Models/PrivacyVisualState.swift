@@ -18,25 +18,6 @@ public enum WindowPrivacyPhase: String, Sendable, Equatable {
     case bossLocked
     /// 清晰区可视化框选编辑态（临时接管鼠标与键盘事件）
     case editingClearRegion
-
-    public var displayName: String {
-        switch self {
-        case .hidden:
-            return "未激活"
-        case .activeProtected:
-            return "前台防窥"
-        case .hoverAwake:
-            return "悬停唤醒"
-        case .unfocusedShielded:
-            return "失焦全遮"
-        case .peeking:
-            return "临时透视"
-        case .bossLocked:
-            return "老板键锁定"
-        case .editingClearRegion:
-            return "编辑清晰区"
-        }
-    }
 }
 
 /// 单个遮罩窗口某一帧所需的完整不可变渲染快照
@@ -44,7 +25,6 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
     public let targetWindowID: CGWindowID
     /// 所属进程 PID（用于目标应用退出时精准回收热备池中的关联遮罩）
     public let ownerPID: pid_t
-    public let ruleID: UUID
     public let phase: WindowPrivacyPhase
 
     /// 目标窗口在 AppKit 坐标系下的全局位置与尺寸
@@ -84,17 +64,14 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
 
     /// 本次视觉状态切换的动画时长（秒）；0 表示即时更新
     public let transitionDuration: TimeInterval
-    /// 拖拽防漏四周临时扩边像素量（pt，0 表示紧贴原窗口，低/中/高速拖拽分别四周扩展 10/15/20）
+    /// 拖拽防漏四周固定护边像素量（pt，0 表示紧贴原窗口，拖拽期间固定扩展 15pt）
     public let edgeExpansion: CGFloat
-    /// 当前是否仍处于拖拽扩边缓冲保活期（用于在按住停手缩回 0 期间触发全量刷新时不提前拆毁 20pt 透明外框）
-    public let keepDragBuffer: Bool
 
     public var id: CGWindowID { targetWindowID }
 
     public init(
         targetWindowID: CGWindowID,
         ownerPID: pid_t = 0,
-        ruleID: UUID,
         phase: WindowPrivacyPhase,
         frame: CGRect,
         windowLevel: Int,
@@ -113,12 +90,10 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
         zOrderIndex: Int = 0,
         usesPhysicalSandwich: Bool = false,
         transitionDuration: TimeInterval = 0,
-        edgeExpansion: CGFloat = 0,
-        keepDragBuffer: Bool = false
+        edgeExpansion: CGFloat = 0
     ) {
         self.targetWindowID = targetWindowID
         self.ownerPID = ownerPID
-        self.ruleID = ruleID
         self.phase = phase
         self.frame = frame
         self.windowLevel = windowLevel
@@ -138,6 +113,5 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
         self.usesPhysicalSandwich = usesPhysicalSandwich
         self.transitionDuration = transitionDuration
         self.edgeExpansion = edgeExpansion
-        self.keepDragBuffer = keepDragBuffer
     }
 }

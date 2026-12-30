@@ -15,8 +15,6 @@ public final class HotKeyAndPeekService {
     public private(set) var isPeeking: Bool = false
     /// 老板键注册是否发生冲突失败（供设置页提示用户换键）
     public private(set) var bossKeyRegistrationFailed: Bool = false
-    /// 最近一次采样的全局鼠标位置（AppKit 全局坐标）
-    public private(set) var currentMouseLocation: CGPoint = NSEvent.mouseLocation
     /// 当前是否处于近 4 秒内持续敲击普通键盘按键的活跃打字态（供清晰区“仅打字时显现”模式毫秒级驱动）
     public private(set) var isRecentlyTyping: Bool = false
 
@@ -618,7 +616,6 @@ public final class HotKeyAndPeekService {
     private func emitCoalescedMouseActivity(at timestamp: CFTimeInterval) {
         lastMouseEmitTime = timestamp
         let loc = NSEvent.mouseLocation
-        currentMouseLocation = loc
         if updateSignificantMouseMovementIfNeeded(at: loc) {
             cachedSystemIdleSeconds = 0
             lastSystemIdleSampleTime = timestamp

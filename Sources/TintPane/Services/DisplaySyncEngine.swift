@@ -25,9 +25,6 @@ public final class DisplaySyncEngine: NSObject {
     /// 当前是否处于拖拽连续跟手态
     public var isContinuousTrackingActive: Bool { isContinuousTracking }
 
-    /// 当前是否处于动态生命周期脉冲窗口内
-    public var isPulseActive: Bool { CACurrentMediaTime() < pulseDeadline }
-
     /// 当前生命周期脉冲剩余时长（秒）
     public var remainingPulseSeconds: CFTimeInterval {
         max(0, pulseDeadline - CACurrentMediaTime())
