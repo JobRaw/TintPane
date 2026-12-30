@@ -97,4 +97,6 @@ bash Scripts/build_app.sh --install
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+Copyright (c) 2026 JobRaw
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。
