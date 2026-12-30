@@ -35,6 +35,7 @@ public final class PrivacyMaskCanvasView: NSView {
     private var lastSnapshot: OverlayRenderSnapshot?
     private var lastBlurMaskKey: BlurMaskCacheKey?
     private var lastLaidOutSize: CGSize = .zero
+    private var currentEdgeExpansion: CGFloat = 0
     private var blurHideGeneration: UInt64 = 0
     /// 双缓冲交替复用的离屏位图上下文，彻底避开旧 maskImage 仍被引用导致的 CoreGraphics 写时复制全图拷贝
     private var reusableBlurMaskContexts: [CGContext?] = [nil, nil]
@@ -65,7 +66,8 @@ public final class PrivacyMaskCanvasView: NSView {
         blurView.state = .active
         blurView.material = .fullScreenUI
         blurView.appearance = NSAppearance(named: .darkAqua)
-        blurView.autoresizingMask = [.width, .height]
+        // 由画布按九宫格/挖洞模式精确控位：挖洞态切档期间锁死毛玻璃在原窗框内，彻底消除全尺寸离屏大图重建
+        blurView.autoresizingMask = []
         blurView.frame = bounds
         blurView.isHidden = true
         addSubview(blurView)
@@ -80,18 +82,25 @@ public final class PrivacyMaskCanvasView: NSView {
     public override func layout() {
         super.layout()
         let newSize = bounds.size
+        let targetBlurFrame = resolveBlurViewFrame(in: bounds, for: lastSnapshot)
         let sizeChanged = abs(newSize.width - lastLaidOutSize.width) >= 0.25
             || abs(newSize.height - lastLaidOutSize.height) >= 0.25
-        guard sizeChanged else { return }
+        let blurFrameChanged = abs(blurView.frame.origin.x - targetBlurFrame.origin.x) >= 0.25
+            || abs(blurView.frame.origin.y - targetBlurFrame.origin.y) >= 0.25
+            || abs(blurView.frame.width - targetBlurFrame.width) >= 0.25
+            || abs(blurView.frame.height - targetBlurFrame.height) >= 0.25
+        guard sizeChanged || blurFrameChanged else { return }
         lastLaidOutSize = newSize
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        blurView.frame = bounds
+        blurView.frame = targetBlurFrame
         dimmingView.frame = bounds
         CATransaction.commit()
 
-        dimmingView.handleBoundsSizeChanged()
+        if sizeChanged {
+            dimmingView.handleBoundsSizeChanged()
+        }
     }
 
     public override func viewDidChangeBackingProperties() {
@@ -114,8 +123,23 @@ public final class PrivacyMaskCanvasView: NSView {
         }
 
         let previous = lastSnapshot
-        let hasVisualChange = shouldRedraw(previous: previous, current: snapshot)
+        let clampedExpansion = max(0, snapshot.edgeExpansion)
+        let expansionChanged = abs(clampedExpansion - currentEdgeExpansion) >= 0.25
+        let hasVisualChange = expansionChanged || shouldRedraw(previous: previous, current: snapshot)
+        currentEdgeExpansion = clampedExpansion
+        dimmingView.setEdgeExpansion(clampedExpansion)
         lastSnapshot = snapshot
+
+        let targetBlurFrame = resolveBlurViewFrame(in: bounds, for: snapshot)
+        if abs(blurView.frame.origin.x - targetBlurFrame.origin.x) >= 0.25
+            || abs(blurView.frame.origin.y - targetBlurFrame.origin.y) >= 0.25
+            || abs(blurView.frame.width - targetBlurFrame.width) >= 0.25
+            || abs(blurView.frame.height - targetBlurFrame.height) >= 0.25 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            blurView.frame = targetBlurFrame
+            CATransaction.commit()
+        }
 
         guard hasVisualChange || previous == nil else { return false }
 
@@ -132,6 +156,37 @@ public final class PrivacyMaskCanvasView: NSView {
         return true
     }
 
+    /// 拖拽快轨档位切换专用（须在修改画布 frame 前调用）：仅同步四周扩边偏移状态；
+    /// 挖洞毛玻璃尺寸始终锁死为原窗大小、零离屏大图重建，由压暗层承接外扩护边并保持清晰区纹丝不动
+    @discardableResult
+    public func prepareDragEdgeExpansion(_ expansion: CGFloat) -> Bool {
+        let clamped = max(0, expansion)
+        guard abs(clamped - currentEdgeExpansion) >= 0.25 else {
+            return false
+        }
+        currentEdgeExpansion = clamped
+        dimmingView.setEdgeExpansion(clamped)
+        return true
+    }
+
+    /// 拖拽快轨修改画布尺寸后补齐子视图对齐与脏区标记
+    public func finalizeDragEdgeExpansionLayout() {
+        let targetBlurFrame = resolveBlurViewFrame(in: bounds, for: lastSnapshot)
+        if abs(blurView.frame.origin.x - targetBlurFrame.origin.x) >= 0.25
+            || abs(blurView.frame.origin.y - targetBlurFrame.origin.y) >= 0.25
+            || abs(blurView.frame.width - targetBlurFrame.width) >= 0.25
+            || abs(blurView.frame.height - targetBlurFrame.height) >= 0.25 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            blurView.frame = targetBlurFrame
+            CATransaction.commit()
+        }
+        if let snapshot = lastSnapshot, snapshot.phase != .peeking {
+            updateBlurLayer(for: snapshot, animatedDuration: 0)
+            dimmingView.handleBoundsSizeChanged()
+        }
+    }
+
     /// 立刻将当前画布布局与脏区同步绘制到位，避免窗口缩放或热备首帧显身落后一帧
     public func flushDisplayIfNeeded() {
         layoutSubtreeIfNeeded()
@@ -142,6 +197,8 @@ public final class PrivacyMaskCanvasView: NSView {
     public func prepareForSameWindowReuse() {
         blurHideGeneration &+= 1
         lastSnapshot = nil
+        currentEdgeExpansion = 0
+        dimmingView.setEdgeExpansion(0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         blurView.layer?.removeAllAnimations()
@@ -167,6 +224,7 @@ public final class PrivacyMaskCanvasView: NSView {
         lastSnapshot = nil
         lastBlurMaskKey = nil
         lastLaidOutSize = .zero
+        currentEdgeExpansion = 0
         releaseReusableBlurMaskBuffers()
 
         CATransaction.begin()
@@ -202,6 +260,7 @@ public final class PrivacyMaskCanvasView: NSView {
             abs(previous.spotlightInnerRadius - current.spotlightInnerRadius) > 0.5 ||
             abs(previous.spotlightOuterRadius - current.spotlightOuterRadius) > 0.5 ||
             Self.effectiveCutoutOcclusions(for: previous) != Self.effectiveCutoutOcclusions(for: current) ||
+            abs(previous.edgeExpansion - current.edgeExpansion) >= 0.25 ||
             abs(previous.frame.width - current.frame.width) >= 0.25 ||
             abs(previous.frame.height - current.frame.height) >= 0.25 {
             return true
@@ -257,7 +316,10 @@ public final class PrivacyMaskCanvasView: NSView {
 
         blurHideGeneration &+= 1
         let targetAlpha = CGFloat(min(max(0, snapshot.blurIntensity), 1))
-        let effectiveSize = (bounds.width >= 1 && bounds.height >= 1) ? bounds.size : snapshot.frame.size
+        let targetBlurFrame = resolveBlurViewFrame(in: bounds, for: snapshot)
+        let effectiveSize = (targetBlurFrame.width >= 1 && targetBlurFrame.height >= 1)
+            ? targetBlurFrame.size
+            : snapshot.frame.size
         let backingScale = resolveBackingScaleFactor(for: snapshot.frame)
         let maskKey = makeBlurMaskKey(for: snapshot, canvasSize: effectiveSize, scale: backingScale)
         if maskKey != lastBlurMaskKey {
@@ -294,6 +356,32 @@ public final class PrivacyMaskCanvasView: NSView {
                 blurView.animator().alphaValue = targetAlpha
             }
         }
+    }
+
+    /// 计算毛玻璃视图在画布中的布局：纯圆角九宫格态直接铺满扩边画布（零重绘）；
+    /// 含清晰区/聚光灯/上层扣空的挖洞态下始终锁死在原窗口区域，彻底避免拖拽切档重建全尺寸离屏大图
+    private func resolveBlurViewFrame(
+        in containerBounds: CGRect,
+        for snapshot: OverlayRenderSnapshot?
+    ) -> CGRect {
+        guard currentEdgeExpansion >= 0.25,
+              let snapshot else {
+            return containerBounds
+        }
+        let hasCutout = snapshot.clearRegionRect != nil
+            || snapshot.spotlightActive
+            || !Self.effectiveCutoutOcclusions(for: snapshot).isEmpty
+        guard hasCutout else {
+            return containerBounds
+        }
+        let insetX = min(currentEdgeExpansion, max(0, (containerBounds.width - 1) / 2))
+        let insetY = min(currentEdgeExpansion, max(0, (containerBounds.height - 1) / 2))
+        return CGRect(
+            x: insetX,
+            y: insetY,
+            width: max(1, containerBounds.width - insetX * 2),
+            height: max(1, containerBounds.height - insetY * 2)
+        )
     }
 
     private func resolveBackingScaleFactor(for appKitFrame: CGRect) -> CGFloat {
@@ -487,7 +575,7 @@ public final class PrivacyMaskCanvasView: NSView {
         ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1.0))
         ctx.fill(rect)
 
-        // 2. 清晰区完全挖空，保证打字区字迹 100% 锐利不模糊
+        // 2. 清晰区完全挖空，保证打字区字迹 100% 锐利不模糊（挖洞毛玻璃尺寸始终对齐原窗，无需偏移）
         if let clearRect = snapshot.clearRegionRect {
             let clearRadius = min(
                 CGFloat(snapshot.clearRegionCornerRadius),
@@ -588,9 +676,14 @@ public final class PrivacyMaskCanvasView: NSView {
 private final class DimmingLayerView: NSView {
     private var snapshot: OverlayRenderSnapshot?
     private var usesDirectLayerFill: Bool = false
+    private var edgeExpansion: CGFloat = 0
 
     override var isFlipped: Bool { false }
     override var isOpaque: Bool { false }
+
+    func setEdgeExpansion(_ expansion: CGFloat) {
+        edgeExpansion = max(0, expansion)
+    }
 
     func apply(snapshot: OverlayRenderSnapshot, transitionDuration: TimeInterval) {
         self.snapshot = snapshot
@@ -709,6 +802,7 @@ private final class DimmingLayerView: NSView {
     func resetForReuse() {
         snapshot = nil
         usesDirectLayerFill = false
+        edgeExpansion = 0
         needsDisplay = false
         if let layer {
             layer.removeAllAnimations()
@@ -737,14 +831,40 @@ private final class DimmingLayerView: NSView {
         ctx.addPath(outerPath)
         ctx.clip()
 
-        // 1. 填充纯中性深黑主防窥压暗膜（不偏色）
-        if snapshot.dimOpacity > 0.001 {
-            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: CGFloat(snapshot.dimOpacity)))
-            ctx.fill(bounds)
+        // 1. 填充纯中性深黑主防窥压暗膜（若开启挖洞毛玻璃且暗度很低，外扩防漏护边自动补齐遮蔽浓度防漏白）
+        let expand = edgeExpansion
+        let hasExpansion = expand >= 0.25
+        let baseDimAlpha = snapshot.dimOpacity > 0.001 ? CGFloat(snapshot.dimOpacity) : 0
+        let outerGuardAlpha: CGFloat = (hasExpansion && snapshot.blurEnabled && snapshot.blurIntensity > 0.005)
+            ? max(baseDimAlpha, CGFloat(min(1.0, snapshot.blurIntensity * 0.65)))
+            : baseDimAlpha
+
+        if outerGuardAlpha > 0.001 {
+            if hasExpansion && abs(outerGuardAlpha - baseDimAlpha) > 0.01 {
+                ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: outerGuardAlpha))
+                ctx.fill(bounds)
+                let innerRect = CGRect(
+                    x: expand,
+                    y: expand,
+                    width: max(0, bounds.width - expand * 2),
+                    height: max(0, bounds.height - expand * 2)
+                )
+                if innerRect.width > 0 && innerRect.height > 0 {
+                    ctx.saveGState()
+                    ctx.setBlendMode(.copy)
+                    ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: baseDimAlpha))
+                    ctx.fill(innerRect)
+                    ctx.restoreGState()
+                }
+            } else if baseDimAlpha > 0.001 {
+                ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: baseDimAlpha))
+                ctx.fill(bounds)
+            }
         }
 
-        // 2. 清晰区使用 .copy 直接替换为独立暗度，确保 0% 完全原亮、15% 柔和轻暗且绝不与主区双重叠加
-        if let clearRect = snapshot.clearRegionRect {
+        // 2. 清晰区使用 .copy 直接替换为独立暗度（四周扩边时同步正向平移局部坐标，保持在屏幕中绝对对齐）
+        if let rawClearRect = snapshot.clearRegionRect {
+            let clearRect = rawClearRect.offsetBy(dx: expand, dy: expand)
             let clearRadius = min(
                 CGFloat(snapshot.clearRegionCornerRadius),
                 clearRect.width / 2,
@@ -761,7 +881,8 @@ private final class DimmingLayerView: NSView {
         }
 
         // 3. 鼠标跟随柔边聚光灯：平滑擦除光标周围压暗膜
-        if snapshot.spotlightActive, let center = snapshot.spotlightCenter {
+        if snapshot.spotlightActive, let rawCenter = snapshot.spotlightCenter {
+            let center = CGPoint(x: rawCenter.x + expand, y: rawCenter.y + expand)
             PrivacyMaskCanvasView.drawFeatheredSpotlightPunch(
                 in: ctx,
                 center: center,
@@ -776,12 +897,13 @@ private final class DimmingLayerView: NSView {
             ctx.saveGState()
             ctx.setBlendMode(.clear)
             for region in cutoutRegions {
+                let shiftedFrame = region.localFrame.offsetBy(dx: expand, dy: expand)
                 let r = min(
                     CGFloat(region.cornerRadius),
-                    region.localFrame.width / 2,
-                    region.localFrame.height / 2
+                    shiftedFrame.width / 2,
+                    shiftedFrame.height / 2
                 )
-                let path = CGPath(roundedRect: region.localFrame, cornerWidth: r, cornerHeight: r, transform: nil)
+                let path = CGPath(roundedRect: shiftedFrame, cornerWidth: r, cornerHeight: r, transform: nil)
                 ctx.addPath(path)
                 ctx.fillPath()
             }

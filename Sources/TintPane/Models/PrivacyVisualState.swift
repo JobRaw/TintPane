@@ -84,6 +84,10 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
 
     /// 本次视觉状态切换的动画时长（秒）；0 表示即时更新
     public let transitionDuration: TimeInterval
+    /// 拖拽防漏四周临时扩边像素量（pt，0 表示紧贴原窗口，低/中/高速拖拽分别四周扩展 10/15/20）
+    public let edgeExpansion: CGFloat
+    /// 当前是否仍处于拖拽扩边缓冲保活期（用于在按住停手缩回 0 期间触发全量刷新时不提前拆毁 20pt 透明外框）
+    public let keepDragBuffer: Bool
 
     public var id: CGWindowID { targetWindowID }
 
@@ -108,7 +112,9 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
         occlusions: [OcclusionRegion] = [],
         zOrderIndex: Int = 0,
         usesPhysicalSandwich: Bool = false,
-        transitionDuration: TimeInterval = 0
+        transitionDuration: TimeInterval = 0,
+        edgeExpansion: CGFloat = 0,
+        keepDragBuffer: Bool = false
     ) {
         self.targetWindowID = targetWindowID
         self.ownerPID = ownerPID
@@ -131,5 +137,7 @@ public struct OverlayRenderSnapshot: Sendable, Equatable, Identifiable {
         self.zOrderIndex = zOrderIndex
         self.usesPhysicalSandwich = usesPhysicalSandwich
         self.transitionDuration = transitionDuration
+        self.edgeExpansion = edgeExpansion
+        self.keepDragBuffer = keepDragBuffer
     }
 }

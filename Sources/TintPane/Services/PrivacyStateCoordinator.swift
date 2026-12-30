@@ -423,14 +423,14 @@ public final class PrivacyStateCoordinator {
             self?.handleWindowsOrMouseChanged()
         }
 
-        windowTracker.onFastOriginSync = { [weak self] fastFrames in
+        windowTracker.onFastOriginSync = { [weak self] fastGeometries in
             guard let self,
                   !self.isStopped,
                   self.permissionMonitor.isAccessibilityTrusted,
                   self.configStore.globalSettings.isGlobalEnabled else {
                 return
             }
-            self.overlayPool.applyFastOrigins(fastFrames)
+            self.overlayPool.applyFastDragGeometries(fastGeometries)
         }
 
         windowTracker.onWillFocusWindowByClick = { [weak self] windowID, targetLayer in
@@ -939,6 +939,8 @@ public final class PrivacyStateCoordinator {
             let usesPhysicalSandwich = !(isPreElevated || (win.isAppActive && !hasSameLayerOccluder))
 
             let renderFrame = windowTracker.activePredictedFramesByWindowID[win.windowID] ?? win.appKitFrame
+            let edgeExpansion = windowTracker.activeDragExpansionsByWindowID[win.windowID] ?? 0
+            let keepDragBuffer = windowTracker.isDragBufferActive(for: win.windowID)
             let effectiveLocalMousePoint = CGPoint(
                 x: mouseGlobal.x - renderFrame.minX,
                 y: mouseGlobal.y - renderFrame.minY
@@ -956,6 +958,8 @@ public final class PrivacyStateCoordinator {
                 buildSnapshot(
                     for: win,
                     renderFrame: renderFrame,
+                    edgeExpansion: edgeExpansion,
+                    keepDragBuffer: keepDragBuffer,
                     rule: rule,
                     settings: settings,
                     phase: phase,
@@ -1056,6 +1060,8 @@ public final class PrivacyStateCoordinator {
     private func buildSnapshot(
         for win: TrackedWindowInfo,
         renderFrame: CGRect,
+        edgeExpansion: CGFloat,
+        keepDragBuffer: Bool,
         rule: AppPrivacyRule,
         settings: GlobalSettings,
         phase: WindowPrivacyPhase,
@@ -1089,7 +1095,9 @@ public final class PrivacyStateCoordinator {
                 occlusions: win.occlusions,
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
-                transitionDuration: transitionDuration
+                transitionDuration: transitionDuration,
+                edgeExpansion: edgeExpansion,
+                keepDragBuffer: keepDragBuffer
             )
 
         case .editingClearRegion:
@@ -1125,7 +1133,9 @@ public final class PrivacyStateCoordinator {
                 occlusions: win.occlusions,
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
-                transitionDuration: transitionDuration
+                transitionDuration: transitionDuration,
+                edgeExpansion: edgeExpansion,
+                keepDragBuffer: keepDragBuffer
             )
 
         case .unfocusedShielded:
@@ -1150,7 +1160,9 @@ public final class PrivacyStateCoordinator {
                 occlusions: win.occlusions,
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
-                transitionDuration: transitionDuration
+                transitionDuration: transitionDuration,
+                edgeExpansion: edgeExpansion,
+                keepDragBuffer: keepDragBuffer
             )
 
         case .activeProtected, .hoverAwake:
@@ -1190,7 +1202,9 @@ public final class PrivacyStateCoordinator {
                 occlusions: win.occlusions,
                 zOrderIndex: win.zOrderIndex,
                 usesPhysicalSandwich: usesPhysicalSandwich,
-                transitionDuration: transitionDuration
+                transitionDuration: transitionDuration,
+                edgeExpansion: edgeExpansion,
+                keepDragBuffer: keepDragBuffer
             )
 
         case .hidden:

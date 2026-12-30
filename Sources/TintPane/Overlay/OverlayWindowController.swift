@@ -11,6 +11,11 @@ private final class PrivacyOverlayPanel: NSPanel {
 
     override var canBecomeKey: Bool { allowsKeyFocus }
     override var canBecomeMain: Bool { false }
+
+    /// 放行常驻 20pt 全透明安全垫外框贴近或跨越屏幕顶栏与多屏边界，防止系统强行把面板顶偏
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 }
 
 /// 单个受保护窗口对应的夹层穿透遮罩控制器
@@ -28,6 +33,9 @@ public final class OverlayWindowController {
         }
     }
 
+    /// 拖拽防漏扩边最大安全缓冲边距（pt，覆盖高速 20pt 档，拖拽全程外框锁死不变免重建窗口）
+    public static let maxDragEdgeExpansion: CGFloat = 20.0
+
     public private(set) var targetWindowID: CGWindowID
 
     private let panel: PrivacyOverlayPanel
@@ -37,6 +45,9 @@ public final class OverlayWindowController {
 
     private var isCurrentlyVisible = false
     private var isInteractiveEditing = false
+    private var lastTargetBaseSize: CGSize = .zero
+    private var hasSkyLightPositionOverride = false
+    private var lastEffectivePanelAppKitOrigin: CGPoint?
     private var lastAppliedLevel: Int?
     private var isInPhysicalSandwich = false
     private var targetPanelAlphaGoal: CGFloat = 1.0
@@ -47,18 +58,26 @@ public final class OverlayWindowController {
     private var localKeyMonitor: Any?
     private var onEditorResignKey: (() -> Void)?
 
-    /// 当前遮罩面板的系统窗口编号（用于多遮罩相对排序）
+    /// 当前遮罩面板的系统窗口编号（用于多遮罩相对排序与底层通道直移）
     public var overlayWindowNumber: Int { panel.windowNumber }
     /// 当前是否处于与目标窗同层的物理真夹层态
     public var isInPhysicalSandwichState: Bool { isInPhysicalSandwich }
     /// 当前面板是否处于上屏可见态
     public var isCurrentlyVisibleState: Bool { isCurrentlyVisible }
+    /// 当前是否处于清晰区可视化编辑态
+    public var isInteractiveEditingState: Bool { isInteractiveEditing }
+    /// 最近一次对齐的目标业务窗口尺寸（供底层直推通道过滤缩放事件）
+    public var targetBaseSizeState: CGSize { lastTargetBaseSize }
 
     public init(targetWindowID: CGWindowID, initialFrame: CGRect) {
         self.targetWindowID = targetWindowID
 
+        // 创建之初即常驻四周 20pt 全透明穿透外框显存，内部画布严格居中对齐应用原尺寸；
+        // 任意位置起拖、三指拖移及松手归位全程零面板尺寸重建、零显存重分配
+        let margin = Self.maxDragEdgeExpansion
+        let bufferedPanelFrame = initialFrame.insetBy(dx: -margin, dy: -margin)
         let overlayPanel = PrivacyOverlayPanel(
-            contentRect: initialFrame,
+            contentRect: bufferedPanelFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -78,13 +97,16 @@ public final class OverlayWindowController {
             .ignoresCycle
         ]
 
-        let root = NSView(frame: CGRect(origin: .zero, size: initialFrame.size))
+        let root = NSView(frame: CGRect(origin: .zero, size: bufferedPanelFrame.size))
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.clear.cgColor
         root.autoresizingMask = [.width, .height]
 
-        let canvas = PrivacyMaskCanvasView(frame: root.bounds)
-        canvas.autoresizingMask = [.width, .height]
+        let canvas = PrivacyMaskCanvasView(
+            frame: CGRect(x: margin, y: margin, width: initialFrame.width, height: initialFrame.height)
+        )
+        // 由控制器统一管理画布在常驻透明缓冲容器中的精确定位与三档扩边尺寸，避免自动缩放撑满透明边距
+        canvas.autoresizingMask = []
         root.addSubview(canvas)
 
         overlayPanel.contentView = root
@@ -92,6 +114,8 @@ public final class OverlayWindowController {
         self.panel = overlayPanel
         self.rootContainerView = root
         self.canvasView = canvas
+        self.lastTargetBaseSize = initialFrame.size
+        self.lastEffectivePanelAppKitOrigin = bufferedPanelFrame.origin
     }
 
     /// 同步最新单窗渲染快照；返回本帧是否新上屏及是否产生实际视觉/几何变更
@@ -134,29 +158,28 @@ public final class OverlayWindowController {
         }
         isInPhysicalSandwich = wantsSandwich
 
-        // 2. 几何位置与尺寸极速对齐（收紧至 0.25pt 亚像素精度，消除 Retina 屏 1px 边缘微缝）
-        let sameSize = abs(panel.frame.width - snapshot.frame.width) < 0.25
-            && abs(panel.frame.height - snapshot.frame.height) < 0.25
-        let sameOrigin = abs(panel.frame.origin.x - snapshot.frame.origin.x) < 0.25
-            && abs(panel.frame.origin.y - snapshot.frame.origin.y) < 0.25
-
-        var didResize = false
-        if sameSize {
-            if !sameOrigin {
-                panel.setFrameOrigin(snapshot.frame.origin)
-                didMutate = true
-            }
-        } else {
-            didResize = true
+        // 2. 几何位置与尺寸极速对齐（先同步画布扩边偏移，再统一落位常驻透明外框与画布框，消除布局时读取旧偏移）
+        let desiredExpansion: CGFloat = isInteractiveEditing
+            ? 0
+            : min(Self.maxDragEdgeExpansion, max(0, snapshot.edgeExpansion))
+        let keepBuffer = !isInteractiveEditing
+        let useSkyLightMove = !isInteractiveEditing
+            && (desiredExpansion > 0 || snapshot.keepDragBuffer)
+            && SkyLightWindowBridge.shared.isAvailable
+        _ = canvasView.prepareDragEdgeExpansion(desiredExpansion)
+        let geometryResult = applyPanelAndCanvasGeometry(
+            baseFrame: snapshot.frame,
+            edgeExpansion: desiredExpansion,
+            keepBufferAllocated: keepBuffer,
+            preferSkyLightDirectMove: useSkyLightMove,
+            forceSyncAppKitOrigin: !useSkyLightMove
+        )
+        if geometryResult.didMutate {
             didMutate = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            panel.setFrame(snapshot.frame, display: false)
-            rootContainerView.layoutSubtreeIfNeeded()
-            CATransaction.commit()
         }
+        let didResize = geometryResult.didResize
 
-        // 3. 非编辑态下更新底层毛玻璃与上层中性深黑压暗画布（缩放帧与首显帧同步刷出，消除尺寸滞后一拍）
+        // 3. 非编辑态下更新底层毛玻璃与上层中性深黑压暗画布（缩放帧、扩边切档与首显帧同步刷出，消除滞后一拍）
         if !isInteractiveEditing {
             let canvasMutated = canvasView.apply(snapshot: snapshot)
             if canvasMutated {
@@ -258,23 +281,63 @@ public final class OverlayWindowController {
         return true
     }
 
-    /// 纯平移拖拽直通更新：仅移动面板原点，零重绘、零对象分配
+    /// 纯平移拖拽直通更新：透明外框常驻锁死尺寸，优先走 SkyLight 原子事务亚毫秒直移（跳过 AppKit 6~15ms 延迟），松手时强制回齐 AppKit 缓存
     @discardableResult
-    public func applyFastOrigin(_ origin: CGPoint) -> Bool {
+    public func applyFastDragGeometry(
+        baseFrame: CGRect,
+        edgeExpansion: CGFloat,
+        keepBufferAllocated: Bool,
+        skipOriginMoveIfAlreadySynced: Bool = false,
+        forceSyncAppKitOrigin: Bool = false
+    ) -> Bool {
         guard isCurrentlyVisible, !isInteractiveEditing else { return false }
-        let current = panel.frame.origin
-        guard abs(current.x - origin.x) >= 0.25 || abs(current.y - origin.y) >= 0.25 else {
-            return false
+        let clampedExpansion = min(Self.maxDragEdgeExpansion, max(0, edgeExpansion))
+        let canvasExpanded = canvasView.prepareDragEdgeExpansion(clampedExpansion)
+        let geometry = applyPanelAndCanvasGeometry(
+            baseFrame: baseFrame,
+            edgeExpansion: clampedExpansion,
+            keepBufferAllocated: keepBufferAllocated,
+            preferSkyLightDirectMove: !forceSyncAppKitOrigin && SkyLightWindowBridge.shared.isAvailable,
+            skipOriginMove: skipOriginMoveIfAlreadySynced && !forceSyncAppKitOrigin,
+            forceSyncAppKitOrigin: forceSyncAppKitOrigin
+        )
+        if canvasExpanded || geometry.didResize {
+            canvasView.finalizeDragEdgeExpansionLayout()
+            canvasView.flushDisplayIfNeeded()
         }
-        panel.setFrameOrigin(origin)
-        return true
+        return geometry.didMutate || canvasExpanded
+    }
+
+    /// 拖拽结束松手或静置时将 AppKit 内部面板原点缓存与底层窗口服务坐标 100% 对齐
+    public func reconcileAppKitOriginIfNeeded(baseFrame: CGRect) {
+        guard isCurrentlyVisible, !isInteractiveEditing, hasSkyLightPositionOverride else { return }
+        _ = applyPanelAndCanvasGeometry(
+            baseFrame: baseFrame,
+            edgeExpansion: 0,
+            keepBufferAllocated: true,
+            preferSkyLightDirectMove: false,
+            forceSyncAppKitOrigin: true
+        )
     }
 
     /// 即时对齐遮罩坐标（进入编辑态前置同步调用）
     public func syncFrameImmediately(_ frame: CGRect) {
+        _ = canvasView.prepareDragEdgeExpansion(0)
+        lastTargetBaseSize = frame.size
+        hasSkyLightPositionOverride = false
+        lastEffectivePanelAppKitOrigin = frame.origin
         if !Self.framesApproximatelyEqual(panel.frame, frame) {
             panel.setFrame(frame, display: false)
         }
+        let fullBounds = CGRect(origin: .zero, size: frame.size)
+        if !Self.framesApproximatelyEqual(canvasView.frame, fullBounds) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            canvasView.frame = fullBounds
+            rootContainerView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+        }
+        canvasView.finalizeDragEdgeExpansionLayout()
     }
 
     /// 临时隐藏遮罩（总开关关闭或目标窗口被 100% 压盖时调用）；返回是否实际隐藏了面板
@@ -282,6 +345,7 @@ public final class OverlayWindowController {
     public func hideIfNeeded() -> Bool {
         guard isCurrentlyVisible else { return false }
         isCurrentlyVisible = false
+        _ = canvasView.prepareDragEdgeExpansion(0)
         targetPanelAlphaGoal = 1.0
         alphaAnimationGeneration &+= 1
         panelAlphaAnimationDeadline = 0
@@ -334,12 +398,20 @@ public final class OverlayWindowController {
         }
         panel.alphaValue = 1.0
 
+        let margin = Self.maxDragEdgeExpansion
+        let bufferedPanelFrame = initialFrame.insetBy(dx: -margin, dy: -margin)
+        let centeredCanvasFrame = CGRect(x: margin, y: margin, width: initialFrame.width, height: initialFrame.height)
+        lastTargetBaseSize = initialFrame.size
+        hasSkyLightPositionOverride = false
+        lastEffectivePanelAppKitOrigin = bufferedPanelFrame.origin
         if isSameWindow {
             canvasView.prepareForSameWindowReuse()
-            if !Self.framesApproximatelyEqual(panel.frame, initialFrame) {
+            if !Self.framesApproximatelyEqual(panel.frame, bufferedPanelFrame)
+                || !Self.framesApproximatelyEqual(canvasView.frame, centeredCanvasFrame) {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                panel.setFrame(initialFrame, display: false)
+                panel.setFrame(bufferedPanelFrame, display: false)
+                canvasView.frame = centeredCanvasFrame
                 rootContainerView.layoutSubtreeIfNeeded()
                 CATransaction.commit()
             }
@@ -347,7 +419,8 @@ public final class OverlayWindowController {
             canvasView.resetForReuse()
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            panel.setFrame(initialFrame, display: false)
+            panel.setFrame(bufferedPanelFrame, display: false)
+            canvasView.frame = centeredCanvasFrame
             rootContainerView.needsLayout = true
             rootContainerView.layoutSubtreeIfNeeded()
             CATransaction.commit()
@@ -464,6 +537,99 @@ public final class OverlayWindowController {
     }
 
     // MARK: - 面板透明度过渡与几何辅助
+
+    private func applyPanelAndCanvasGeometry(
+        baseFrame: CGRect,
+        edgeExpansion: CGFloat,
+        keepBufferAllocated: Bool,
+        preferSkyLightDirectMove: Bool = false,
+        skipOriginMove: Bool = false,
+        forceSyncAppKitOrigin: Bool = false
+    ) -> (didMutate: Bool, didResize: Bool) {
+        lastTargetBaseSize = baseFrame.size
+        let desiredMargin: CGFloat = (!isInteractiveEditing && (keepBufferAllocated || edgeExpansion > 0))
+            ? Self.maxDragEdgeExpansion
+            : 0
+        let desiredPanelFrame = baseFrame.insetBy(dx: -desiredMargin, dy: -desiredMargin)
+        let desiredCanvasFrame = CGRect(
+            x: desiredMargin - edgeExpansion,
+            y: desiredMargin - edgeExpansion,
+            width: baseFrame.width + edgeExpansion * 2,
+            height: baseFrame.height + edgeExpansion * 2
+        )
+
+        let samePanelSize = abs(panel.frame.width - desiredPanelFrame.width) < 0.25
+            && abs(panel.frame.height - desiredPanelFrame.height) < 0.25
+        let currentEffectiveOrigin = hasSkyLightPositionOverride
+            ? (lastEffectivePanelAppKitOrigin ?? panel.frame.origin)
+            : panel.frame.origin
+        let sameEffectiveOrigin = abs(currentEffectiveOrigin.x - desiredPanelFrame.origin.x) < 0.25
+            && abs(currentEffectiveOrigin.y - desiredPanelFrame.origin.y) < 0.25
+        let sameAppKitOrigin = abs(panel.frame.origin.x - desiredPanelFrame.origin.x) < 0.25
+            && abs(panel.frame.origin.y - desiredPanelFrame.origin.y) < 0.25
+        let sameCanvasFrame = Self.framesApproximatelyEqual(canvasView.frame, desiredCanvasFrame)
+
+        var didMutate = false
+        var didResize = false
+
+        if samePanelSize {
+            if !skipOriginMove {
+                if preferSkyLightDirectMove && !forceSyncAppKitOrigin {
+                    if !sameEffectiveOrigin {
+                        let primaryHeight = OcclusionCalculator.primaryScreenHeight()
+                        let cgOrigin = CGPoint(
+                            x: desiredPanelFrame.origin.x,
+                            y: primaryHeight - desiredPanelFrame.maxY
+                        )
+                        let overlayWID = panel.windowNumber > 0 ? UInt32(panel.windowNumber) : 0
+                        if overlayWID > 0
+                            && SkyLightWindowBridge.shared.moveOverlayWindow(
+                                overlayWindowID: overlayWID,
+                                toCGOrigin: cgOrigin
+                            ) {
+                            hasSkyLightPositionOverride = true
+                            lastEffectivePanelAppKitOrigin = desiredPanelFrame.origin
+                        } else {
+                            panel.setFrameOrigin(desiredPanelFrame.origin)
+                            hasSkyLightPositionOverride = false
+                            lastEffectivePanelAppKitOrigin = desiredPanelFrame.origin
+                            didMutate = true
+                        }
+                    }
+                } else if hasSkyLightPositionOverride || !sameAppKitOrigin {
+                    panel.setFrameOrigin(desiredPanelFrame.origin)
+                    hasSkyLightPositionOverride = false
+                    lastEffectivePanelAppKitOrigin = desiredPanelFrame.origin
+                    didMutate = true
+                }
+            } else if hasSkyLightPositionOverride {
+                lastEffectivePanelAppKitOrigin = desiredPanelFrame.origin
+            }
+
+            if !sameCanvasFrame {
+                didResize = true
+                didMutate = true
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                canvasView.frame = desiredCanvasFrame
+                rootContainerView.layoutSubtreeIfNeeded()
+                CATransaction.commit()
+            }
+        } else {
+            didResize = true
+            didMutate = true
+            hasSkyLightPositionOverride = false
+            lastEffectivePanelAppKitOrigin = desiredPanelFrame.origin
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(desiredPanelFrame, display: false)
+            canvasView.frame = desiredCanvasFrame
+            rootContainerView.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+        }
+
+        return (didMutate, didResize)
+    }
 
     private func applyPanelAlpha(
         _ targetAlpha: CGFloat,

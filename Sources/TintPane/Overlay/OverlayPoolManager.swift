@@ -161,6 +161,9 @@ public final class OverlayPoolManager {
             CATransaction.flush()
         }
 
+        // 同步最新活跃可见遮罩路由表至底层 SkyLight 直推通道，供 806 推送亚毫秒搬运我方遮罩
+        refreshSkyLightBindings()
+
         if createdCount > 0 || reusedCount > 0 || parkedCount > 0 {
             AppLogger.overlay.info(
                 "遮罩对象池变更: 新建=\(createdCount, privacy: .public), 热备复用=\(reusedCount, privacy: .public), 转入热备=\(parkedCount, privacy: .public), 活跃数=\(self.controllers.count, privacy: .public), 热备数=\(self.warmStandbyPool.count, privacy: .public)"
@@ -224,6 +227,7 @@ public final class OverlayPoolManager {
                 "目标进程退出，彻底释放遮罩: pid=\(pid, privacy: .public), 销毁活跃数=\(destroyedActiveCount, privacy: .public), 销毁热备数=\(destroyedStandbyCount, privacy: .public), 剩余热备=\(self.warmStandbyPool.count, privacy: .public)"
             )
         }
+        refreshSkyLightBindings()
 
         if let finish = pendingEditingFinish {
             AppLogger.overlay.notice("编辑中的目标窗口已关闭或隐藏，自动安全结束编辑态")
@@ -259,22 +263,55 @@ public final class OverlayPoolManager {
         }
     }
 
-    /// 纯平移拖拽直通快道：仅更新遮罩原点并当帧立即冲刷提交给窗口合成器，绕过完整渲染快照重算
-    public func applyFastOrigins(_ framesByWindowID: [CGWindowID: CGRect]) {
-        guard !framesByWindowID.isEmpty else { return }
+    /// 纯平移拖拽直通快道：更新面板位置与低/中/高速四周扩边并当帧立即冲刷提交给窗口合成器，绕过完整渲染快照重算
+    public func applyFastDragGeometries(_ geometriesByWindowID: [CGWindowID: WindowTracker.FastDragGeometry]) {
+        guard !geometriesByWindowID.isEmpty else { return }
         var movedAny = false
-        for (windowID, frame) in framesByWindowID {
+        for (windowID, geometry) in geometriesByWindowID {
             guard windowID != editingWindowID,
                   let controller = controllers[windowID] else {
                 continue
             }
-            if controller.applyFastOrigin(frame.origin) {
+            if controller.applyFastDragGeometry(
+                baseFrame: geometry.frame,
+                edgeExpansion: geometry.edgeExpansion,
+                keepBufferAllocated: geometry.keepBufferAllocated,
+                skipOriginMoveIfAlreadySynced: geometry.skipOriginMoveIfAlreadySynced,
+                forceSyncAppKitOrigin: geometry.forceSyncAppKitOrigin
+            ) {
                 movedAny = true
             }
         }
         if movedAny {
             CATransaction.flush()
         }
+    }
+
+    /// 同步当前活跃可见且非编辑态的遮罩绑定至底层窗口服务直推通道
+    public func refreshSkyLightBindings() {
+        guard SkyLightWindowBridge.shared.isAvailable else { return }
+        var bindings: [SkyLightWindowBridge.OverlayBinding] = []
+        bindings.reserveCapacity(controllers.count)
+        let margin = OverlayWindowController.maxDragEdgeExpansion
+        for (targetWID, controller) in controllers {
+            guard targetWID != editingWindowID,
+                  controller.isCurrentlyVisibleState,
+                  !controller.isInteractiveEditingState,
+                  controller.overlayWindowNumber > 0 else {
+                continue
+            }
+            let size = controller.targetBaseSizeState
+            guard size.width >= 1, size.height >= 1 else { continue }
+            bindings.append(
+                SkyLightWindowBridge.OverlayBinding(
+                    targetWindowID: targetWID,
+                    overlayWindowID: UInt32(controller.overlayWindowNumber),
+                    panelMargin: margin,
+                    targetSize: size
+                )
+            )
+        }
+        SkyLightWindowBridge.shared.updateBindings(bindings)
     }
 
     // MARK: - 热备复用池管理（零重建复现最小化/切空间/切换标签遮罩）
@@ -490,6 +527,7 @@ public final class OverlayPoolManager {
         controller.attachEditorView(editorView) { [weak self] in
             self?.cancelRegionEditing()
         }
+        refreshSkyLightBindings()
     }
 
     /// 安全取消并退出当前清晰区编辑态
@@ -499,6 +537,7 @@ public final class OverlayPoolManager {
         editingWindowID = nil
         onEditingFinished = nil
         controllers[wid]?.detachEditorView()
+        refreshSkyLightBindings()
         AppLogger.overlay.info("已退出清晰区编辑态: windowID=\(wid, privacy: .public)")
         finish?()
     }
@@ -509,6 +548,7 @@ public final class OverlayPoolManager {
         editingWindowID = nil
         onEditingFinished = nil
         controllers[wid]?.detachEditorView()
+        refreshSkyLightBindings()
         action()
         finish?()
     }
@@ -525,6 +565,7 @@ public final class OverlayPoolManager {
         if hidAny {
             CATransaction.flush()
         }
+        refreshSkyLightBindings()
     }
 
     /// 彻底销毁并清空池内全部活跃与热备遮罩（用于失权、停止保护或应用退出）
@@ -545,6 +586,7 @@ public final class OverlayPoolManager {
         controllers.removeAll()
         ownerPIDByWindowID.removeAll()
         lastOrderedVisibleWindowIDs.removeAll()
+        refreshSkyLightBindings()
 
         for entry in warmStandbyPool {
             entry.controller.closeAndCleanup()
