@@ -105,6 +105,8 @@ public final class WindowTracker {
     private static let syntheticDragKeepAliveSeconds: CFTimeInterval = 0.12
     /// 迟到平移认领中最近一次鼠标事件样本的最大有效年龄（秒）
     private static let freshMouseSampleMaxAgeSeconds: CFTimeInterval = 0.15
+    /// 外部点击松手后针对非受保护上层窗最小化动画（约 350~450ms）的单点延迟补检时长（毫秒）
+    private static let postClickOcclusionVerifyDelayMs: Int = 520
 
     /// 动态解析系统窗口编号映射符号，避免硬链接风险；不可用时自动降级几何匹配兜底
     private typealias AXGetWindowFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
@@ -686,6 +688,9 @@ public final class WindowTracker {
     private var browserFallbackTask: Task<Void, Never>?
     @ObservationIgnored
     private var wakeRecoveryTask: Task<Void, Never>?
+    /// 外部点击松手后用于捕获非受保护上层窗最小化动画结束的单点延迟补检任务
+    @ObservationIgnored
+    private var postClickOcclusionVerifyTask: Task<Void, Never>?
     @ObservationIgnored
     private var isDraggingMouse = false
     @ObservationIgnored
@@ -756,6 +761,7 @@ public final class WindowTracker {
         browserFallbackTask = nil
         wakeRecoveryTask?.cancel()
         wakeRecoveryTask = nil
+        cancelPostClickOcclusionVerify()
         cancelMinimizeRestoreWakeTask()
         cancelAllRevivalVerificationTasks()
 
@@ -802,6 +808,7 @@ public final class WindowTracker {
     public func reloadConfiguration() {
         guard isRunning else { return }
         ruleMatcher.invalidateAll()
+        cancelPostClickOcclusionVerify()
         cancelMinimizeRestoreWakeTask()
         cancelAllRevivalVerificationTasks()
         inspectedUnmatchedOnScreenWindowIDs.removeAll()
@@ -827,6 +834,22 @@ public final class WindowTracker {
         if !syncEngine.isContinuousTrackingActive {
             _ = performFastGeometrySync(dragActive: false)
         }
+    }
+
+    /// 供交互入口（临时透视、悬停唤醒与聚光灯）按需执行零跨进程轻量遮挡校准；返回是否实际更新了窗口快照
+    @discardableResult
+    public func refreshOcclusionsIfNeededForInteraction(at point: CGPoint? = nil) -> Bool {
+        guard isRunning, !isDraggingMouse else { return false }
+        let needsCheck: Bool
+        if let point {
+            needsCheck = hasStaleOcclusionCandidate(at: point)
+        } else {
+            needsCheck = trackedWindows.contains { !$0.occlusions.isEmpty }
+        }
+        guard needsCheck else { return false }
+        let previous = trackedWindows
+        _ = performFastGeometrySync(dragActive: false)
+        return trackedWindows != previous
     }
 
     /// 供外部请求立即合帧刷新一次窗口状态（可选启动短时按帧动态脉冲确保动画收尾）
@@ -1030,6 +1053,7 @@ public final class WindowTracker {
         if hadTrackedForPID {
             trackedWindows = trackedWindows.filter { $0.ownerPID != pid }
             if trackedWindows.isEmpty {
+                cancelPostClickOcclusionVerify()
                 resetDragSessionState()
                 syncEngine.setContinuousTracking(false, immediately: true)
             }
@@ -1091,11 +1115,18 @@ public final class WindowTracker {
         case .leftMouseDown:
             guard hasActiveRules else { return }
             let now = CACurrentMediaTime()
+            cancelPostClickOcclusionVerify()
             hardwareMouseUpConsumedAt = 0
             lastLeftMouseEventLocation = location
             lastLeftMouseEventAt = now
             previousMouseLocationForClaim = location
             sawHardwareLeftButtonDuringDrag = (NSEvent.pressedMouseButtons & 1) != 0
+
+            // 若点击落在某受保护窗口外框内但旧快照认为被上层窗挡住，先执行一次零跨进程快轨刷新，
+            // 避免上层工作窗刚经快捷键最小化或关闭导致最小化按钮命中、点击预抬升与标题栏护边漏判
+            if hasStaleOcclusionCandidate(at: location) {
+                _ = performFastGeometrySync(dragActive: false)
+            }
 
             // 检测是否按下某受保护窗口左上角最小化按钮，准备松手零延迟收起遮罩
             armedMinimizeButton = probeMinimizeButtonIfHit(at: location)
@@ -1232,6 +1263,12 @@ public final class WindowTracker {
                 }
             } else if hasActiveRules {
                 syncEngine.requestOneShotSync()
+            }
+
+            // 当仍有受保护窗口处于被上层压盖状态时，预约一次 520ms 单点轻量补检，
+            // 覆盖非受保护上层工作窗最小化动画（约 350~450ms）结束后离屏的过期遮挡清理
+            if hasActiveRules && trackedWindows.contains(where: { !$0.occlusions.isEmpty }) {
+                schedulePostClickOcclusionVerify()
             }
 
         default:
@@ -1460,6 +1497,37 @@ public final class WindowTracker {
         minimizeRestoreWakeTask?.cancel()
         minimizeRestoreWakeTask = nil
         minimizeRestoreWakeTargetTime = 0
+    }
+
+    private func hasStaleOcclusionCandidate(at point: CGPoint) -> Bool {
+        trackedWindows.contains { win in
+            !win.occlusions.isEmpty
+                && win.appKitFrame.contains(point)
+                && !win.containsVisiblePoint(point)
+        }
+    }
+
+    private func schedulePostClickOcclusionVerify() {
+        postClickOcclusionVerifyTask?.cancel()
+        postClickOcclusionVerifyTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(Self.postClickOcclusionVerifyDelayMs))
+            } catch {
+                return
+            }
+            guard let self, self.isRunning else { return }
+            self.postClickOcclusionVerifyTask = nil
+            guard !self.isDraggingMouse,
+                  self.trackedWindows.contains(where: { !$0.occlusions.isEmpty }) else {
+                return
+            }
+            _ = self.performFastGeometrySync(dragActive: false)
+        }
+    }
+
+    private func cancelPostClickOcclusionVerify() {
+        postClickOcclusionVerifyTask?.cancel()
+        postClickOcclusionVerifyTask = nil
     }
 
     private func cancelAllRevivalVerificationTasks() {
@@ -1878,6 +1946,9 @@ public final class WindowTracker {
                 dragActive: dragActive,
                 forceSyncAllOrigins: forceResetOrigins
             )
+            if forceResetOrigins && trackedWindows.contains(where: { !$0.occlusions.isEmpty }) {
+                schedulePostClickOcclusionVerify()
+            }
             if endedDragInTick {
                 onDragSessionEnded?()
             }
@@ -2180,23 +2251,11 @@ public final class WindowTracker {
         for item in survivingFrames {
             let existing = item.existing
 
-            // 精细拓扑校验：仅当“是否完全遮挡 / 是否有同层压盖 / 物理夹层漂移 / 非夹层挖洞区变更”时才回退全量发布
+            // 精细拓扑校验：物理夹层态被上层完全压盖时不撤罩，仅检查同层压盖有无、离屏变更与夹层漂移；
+            // 非夹层态继续校验是否完全遮挡及同层挖洞区变更
             let hadSameLayerOccluder = existing.occlusions.contains(where: \.needsMaskCutout)
             let hasSameLayerOccluder = item.occlusions.contains(where: \.needsMaskCutout)
             if hadSameLayerOccluder != hasSameLayerOccluder {
-                anyGeometryChanged = true
-                anyStructureOrMetadataChanged = true
-            }
-
-            let wasFullyOccluded = OcclusionCalculator.isFullyOccluded(
-                frameAppKit: existing.appKitFrame,
-                occlusions: existing.occlusions
-            )
-            let isNowFullyOccluded = OcclusionCalculator.isFullyOccluded(
-                frameAppKit: item.appKitFrame,
-                occlusions: item.occlusions
-            )
-            if wasFullyOccluded != isNowFullyOccluded {
                 anyGeometryChanged = true
                 anyStructureOrMetadataChanged = true
             }
@@ -2207,6 +2266,14 @@ public final class WindowTracker {
                     anyStructureOrMetadataChanged = true
                 }
                 if sandwichState.isInPhysicalSandwich {
+                    let wasOutsideScreens = !NSScreen.screens.isEmpty
+                        && OcclusionCalculator.computeVisibleBoundsOnScreens(for: existing.appKitFrame) == nil
+                    let isNowOutsideScreens = !NSScreen.screens.isEmpty
+                        && OcclusionCalculator.computeVisibleBoundsOnScreens(for: item.appKitFrame) == nil
+                    if wasOutsideScreens != isNowOutsideScreens {
+                        anyGeometryChanged = true
+                        anyStructureOrMetadataChanged = true
+                    }
                     if OcclusionCalculator.needsPhysicalSandwichReorder(
                         targetWindowID: existing.windowID,
                         overlayWindowNumber: sandwichState.overlayWindowNumber,
@@ -2217,6 +2284,18 @@ public final class WindowTracker {
                         anyStructureOrMetadataChanged = true
                     }
                 } else {
+                    let wasFullyOccluded = OcclusionCalculator.isFullyOccluded(
+                        frameAppKit: existing.appKitFrame,
+                        occlusions: existing.occlusions
+                    )
+                    let isNowFullyOccluded = OcclusionCalculator.isFullyOccluded(
+                        frameAppKit: item.appKitFrame,
+                        occlusions: item.occlusions
+                    )
+                    if wasFullyOccluded != isNowFullyOccluded {
+                        anyGeometryChanged = true
+                        anyStructureOrMetadataChanged = true
+                    }
                     let oldCutouts = existing.occlusions.filter(\.needsMaskCutout)
                     let newCutouts = item.occlusions.filter(\.needsMaskCutout)
                     if oldCutouts != newCutouts {

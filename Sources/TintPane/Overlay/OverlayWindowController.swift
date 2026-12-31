@@ -19,7 +19,7 @@ private final class PrivacyOverlayPanel: NSPanel {
 }
 
 /// 单个受保护窗口对应的夹层穿透遮罩控制器
-/// 负责薄夹层层级对齐、完全被挡自动隐身、平滑过渡动画，以及清晰区编辑态的键鼠隔离治理
+/// 负责物理夹层层级对齐、平滑过渡动画，以及清晰区编辑态的键鼠隔离治理
 @MainActor
 public final class OverlayWindowController {
     /// 单帧应用结果：供对象池区分“首次显身重排”与“发生视觉/几何提交需立刻冲刷事务”
@@ -113,13 +113,27 @@ public final class OverlayWindowController {
     /// 同步最新单窗渲染快照；返回本帧是否新上屏及是否产生实际视觉/几何变更
     @discardableResult
     public func apply(snapshot: OverlayRenderSnapshot, needsSandwichReorder: Bool = false) -> ApplyResult {
+        let wantsSandwich = !isInteractiveEditing && snapshot.usesPhysicalSandwich
+        let isOutsideAllScreens = !NSScreen.screens.isEmpty
+            && OcclusionCalculator.computeVisibleBoundsOnScreens(for: snapshot.frame) == nil
+        let isHiddenByOcclusion: Bool
+        if isInteractiveEditing {
+            isHiddenByOcclusion = false
+        } else if wantsSandwich {
+            // 物理夹层态遮罩始终锚定在目标窗正上方、所有上层工作窗之下，由系统合成器原生裁切；
+            // 被上层窗完全压盖时保持在岗，避免上层窗最小化或关闭动画期间底层露出未遮挡内容
+            isHiddenByOcclusion = isOutsideAllScreens
+        } else {
+            isHiddenByOcclusion = isOutsideAllScreens || OcclusionCalculator.isFullyOccluded(
+                frameAppKit: snapshot.frame,
+                occlusions: snapshot.occlusions
+            )
+        }
+
         let shouldHide = snapshot.phase == .hidden
             || snapshot.frame.width < 1
             || snapshot.frame.height < 1
-            || (!isInteractiveEditing && OcclusionCalculator.isFullyOccluded(
-                frameAppKit: snapshot.frame,
-                occlusions: snapshot.occlusions
-            ))
+            || isHiddenByOcclusion
 
         if shouldHide {
             let didHide = hideIfNeeded()
@@ -132,7 +146,6 @@ public final class OverlayWindowController {
         // 1. 动态双层对齐：
         //    - 物理真夹层态（失焦或上方有同层工作窗）：与目标窗同层（level = targetLayer）并紧贴锚定于目标窗正上方，上层工作窗自然压在遮罩之上（0ms 免挖洞）
         //    - 前台防闪白态（前台激活且上方无同层窗）：高出目标窗 1 级（level = targetLayer + 1），点击目标窗绝不闪白
-        let wantsSandwich = !isInteractiveEditing && snapshot.usesPhysicalSandwich
         let desiredLevelRaw: Int
         if isInteractiveEditing {
             desiredLevelRaw = Int(CGWindowLevelForKey(.floatingWindow))
@@ -309,7 +322,7 @@ public final class OverlayWindowController {
         canvasView.finalizeDragEdgeExpansionLayout()
     }
 
-    /// 临时隐藏遮罩（总开关关闭或目标窗口被 100% 压盖时调用）；返回是否实际隐藏了面板
+    /// 临时隐藏遮罩（总开关关闭、目标窗离屏或非夹层态被 100% 压盖时调用）；返回是否实际隐藏了面板
     @discardableResult
     public func hideIfNeeded() -> Bool {
         guard isCurrentlyVisible else { return false }

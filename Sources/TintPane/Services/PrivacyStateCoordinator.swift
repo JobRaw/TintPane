@@ -98,6 +98,10 @@ public final class PrivacyStateCoordinator {
     private var preElevatedWindowID: CGWindowID?
     @ObservationIgnored
     private var preElevatedUntil: CFTimeInterval = 0
+    /// 鼠标移入旧遮挡区域时的轻量遮挡探针节流时间戳与最小间隔（秒）
+    @ObservationIgnored
+    private var lastMouseOcclusionProbeTime: CFTimeInterval = 0
+    private static let mouseOcclusionProbeIntervalSeconds: CFTimeInterval = 0.30
     @ObservationIgnored
     private var isStarted = false
     /// 显式记录服务已停止，防止停止瞬间尚未取消的异步事件或回调重入创建遮罩
@@ -148,6 +152,7 @@ public final class PrivacyStateCoordinator {
         wasGloballyIdleTimedOut = false
         preElevatedWindowID = nil
         preElevatedUntil = 0
+        lastMouseOcclusionProbeTime = 0
         windowPhases.removeAll()
         isBossLocked = false
         isEffectivePeeking = false
@@ -500,7 +505,10 @@ public final class PrivacyStateCoordinator {
             let effective = rawPeeking && !self.isBossLocked && !self.overlayPool.isEditingRegion
             guard effective != self.isEffectivePeeking else { return }
             self.isEffectivePeeking = effective
-            self.recomputeAndSyncOverlays()
+            let refreshedByTracker = effective && self.windowTracker.refreshOcclusionsIfNeededForInteraction()
+            if !refreshedByTracker {
+                self.recomputeAndSyncOverlays()
+            }
             self.onStatusAppearanceChanged?()
         }
 
@@ -574,6 +582,7 @@ public final class PrivacyStateCoordinator {
             wasGloballyIdleTimedOut = false
             preElevatedWindowID = nil
             preElevatedUntil = 0
+            lastMouseOcclusionProbeTime = 0
             windowPhases.removeAll()
             isEffectivePeeking = false
             hotKeyService.setVisibleProtectedWindowPresence(
@@ -619,8 +628,37 @@ public final class PrivacyStateCoordinator {
     /// 鼠标移动专属轻路径：拖拽期与未开启聚光灯且未跨越窗口边界时直接短路，避免高频重算遮罩
     private func handleMouseActivityChanged(mouseLocation: CGPoint) {
         guard !isStopped, !windowTracker.isLeftMouseDragging else { return }
-        let windows = windowTracker.trackedWindows
+        var windows = windowTracker.trackedWindows
         guard !windows.isEmpty else { return }
+
+        let settings = configStore.globalSettings
+        let hoverWakeActive = !isBossLocked
+            && !overlayPool.isEditingRegion
+            && settings.autoShieldOnUnfocus
+            && settings.hoverWakeEnabled
+        let hasActiveSpotlight = configStore.rules.contains { $0.isEnabled && $0.spotlightEnabled }
+        let tracksActiveMouseLeave = settings.autoShieldOnMouseLeave && windows.contains(where: \.isAppActive)
+
+        // 光标进入“旧快照认为被上层挡住”的受保护窗区域时，按 300ms 轻节流校准窗口遮挡，
+        // 兜底上层工作窗经快捷键最小化或关闭后的悬停唤醒、聚光灯、透视与移出超时恢复
+        if hoverWakeActive || hasActiveSpotlight || isEffectivePeeking || tracksActiveMouseLeave {
+            let now = CACurrentMediaTime()
+            if (now - lastMouseOcclusionProbeTime) >= Self.mouseOcclusionProbeIntervalSeconds {
+                let hasStaleCandidate = windows.contains { win in
+                    !win.occlusions.isEmpty
+                        && win.appKitFrame.contains(mouseLocation)
+                        && !win.containsVisiblePoint(mouseLocation)
+                }
+                if hasStaleCandidate {
+                    lastMouseOcclusionProbeTime = now
+                    if windowTracker.refreshOcclusionsIfNeededForInteraction(at: mouseLocation) {
+                        // 快照变更已通过 onWindowsUpdated 完成悬停与遮罩重算，直接返回避免重复重算
+                        return
+                    }
+                    windows = windowTracker.trackedWindows
+                }
+            }
+        }
 
         let previousHoverAwakeID = hoverAwakeWindowID
         updateHoverWakeState(windows: windows, mouseLocation: mouseLocation)
@@ -632,7 +670,6 @@ public final class PrivacyStateCoordinator {
         }
 
         // 2. 任意可见受保护规则开启了鼠标跟随聚光灯时，必须重算聚光灯中心
-        let hasActiveSpotlight = configStore.rules.contains { $0.isEnabled && $0.spotlightEnabled }
         if hasActiveSpotlight {
             recomputeAndSyncOverlays()
             return
